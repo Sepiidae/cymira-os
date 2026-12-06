@@ -16,7 +16,8 @@ GitHub issues are the source of truth; this file is a summary.
 - [x] Preserve personality state across rebuilds (in-place store update; agents self-update from /run/cymira/lib)
 - [x] x86_64 nucleus boots to the Alpine session (verified under full TCG on an arm64 Mac; vsock->TCP fallback; `cymira.accel`)
 - [ ] CI green on both arches (workflow in `.github/workflows/ci.yml`)
-- [ ] Container personalities (OCI rootfs run by crun inside a Linux personality, or by the nucleus)
+- [x] Container personalities: bubblewrap inside a host Linux personality; Ubuntu 26.04 from ubuntu-base
+- [x] Machine-level poweroff/reboot from any personality; orderly shutdown of every personality
 
 ## M1.5: Windows personality (opt-in, docs/WINDOWS.md)
 - [x] `TYPE=windows-vm` in cymd (UEFI/OVMF, Hyper-V enlightenments, TCP agent), `ROUTES=` allowlist, `ONDEMAND=1` boot on first use (implemented, not boot-tested)

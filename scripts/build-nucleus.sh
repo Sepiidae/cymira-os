@@ -10,6 +10,7 @@ extract_modules "$R"
 install -Dm755 "$OUT/bin/cym" "$R/usr/bin/cym"
 # Source too: personalities that can't run our binary (FreeBSD) rebuild from it.
 install -Dm644 "$ROOT/src/cym/cym.c" "$R/usr/share/cymira/cym.c"
+install -Dm755 "$ROOT/nucleus/share/container-host.sh" "$R/usr/share/cymira/container-host.sh"
 cp -a "$ROOT/nucleus/rootfs/." "$R/"
 ln -sf /sbin/init "$R/init"
 # The nucleus never needs these; keep it small. Keep only this arch's UEFI

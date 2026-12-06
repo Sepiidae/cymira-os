@@ -149,6 +149,34 @@ intentional: it's where per-personality policy will live.
 |---|---|---|---|---|
 | `linux-vm` | direct kernel + `guest-boot` initramfs | vsock | virtio-9p | Alpine |
 | `bsd-vm` | UEFI (aarch64) / BIOS (x86_64) from its own disk; `cidata` seed ISO | TCP | p9fs (FreeBSD 15+) | FreeBSD 15.1 |
+| `container` | bubblewrap inside a host Linux personality (`HOST=`) | vsock port 5600+CID in the host, or hostfwd | bind mounts of the host's `/home`, `/run/cymira` | Ubuntu 26.04 (ubuntu-base) |
+| `windows-vm` | UEFI, on demand | TCP | (virtio-fs, planned) | see docs/WINDOWS.md |
+
+### Container personalities
+
+The nucleus runs no container runtime. `cymd` asks the host personality to
+run `/run/cymira/lib/container-host.sh`, which the nucleus distributes:
+- `create` streams the rootfs tarball over `cym exec` stdin, then syncs and
+  writes a `.complete` marker.
+- `run` executes `bwrap` with the shared `/home` and registry, the
+  distributed `cym` bound at `/usr/bin/cym`, hostname `cymira`, and private
+  PID/IPC/UTS namespaces. It shares the host's network.
+
+That `cym exec` session *is* the container's lifetime. vsock isn't
+network-namespaced, so the container's agent binds a vsock port inside the
+host guest, and the nucleus connects to it directly.
+
+### The nucleus personality and machine shutdown
+
+The nucleus runs its own agent on `unix:/run/cymira/nucleus.sock`, registered
+as personality `nucleus` (no routes). Personalities ship `poweroff`, `reboot`
+and `halt` wrappers in `/usr/local/sbin` that run `cym exec nucleus <cmd>`, so
+those commands act on the whole machine, as they would on one OS. The
+nucleus's `shutdown` then:
+1. marks `/run/cymira/shutting-down`, so `cymd` stops restarting personalities
+2. runs each personality's `SHUTDOWN` command through its agent
+3. waits for the VMs to exit, falls back to ACPI and then kill
+4. syncs and unmounts the store
 
 ### Command collisions
 

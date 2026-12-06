@@ -1,0 +1,3 @@
+#!/bin/sh
+# One machine: reboot means the whole Cymira machine, not just this personality.
+exec cym exec nucleus reboot "$@"

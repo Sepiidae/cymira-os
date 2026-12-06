@@ -568,16 +568,19 @@ static int listen_tcp_on(unsigned port, uint32_t inaddr) {
 }
 
 static int listen_tcp(unsigned port) { return listen_tcp_on(port, INADDR_ANY); }
+static int listen_unix(const char *path);
 
 __attribute__((noreturn)) static int agent_main(int argc, char **argv) {
 	unsigned vport = CYM_DEFAULT_PORT, tport = 0;
+	const char *upath = NULL;
 	int opt;
-	while ((opt = getopt(argc, argv, "v:t:")) != -1) {
+	while ((opt = getopt(argc, argv, "v:t:u:")) != -1) {
 		if (opt == 'v') vport = (unsigned)atoi(optarg);
 		else if (opt == 't') tport = (unsigned)atoi(optarg);
-		else die("usage: cym agent [-v VSOCK_PORT|0] [-t TCP_PORT]");
+		else if (opt == 'u') upath = optarg;
+		else die("usage: cym agent [-v VSOCK_PORT|0] [-t TCP_PORT] [-u UNIX_PATH]");
 	}
-	int lfd[2] = {-1, -1}, n = 0;
+	int lfd[3] = {-1, -1, -1}, n = 0;
 	if (vport) {
 		lfd[n] = listen_vsock(vport);
 		if (lfd[n] >= 0) n++;
@@ -588,8 +591,16 @@ __attribute__((noreturn)) static int agent_main(int argc, char **argv) {
 		if (lfd[n] >= 0) n++;
 		else fprintf(stderr, "cym agent: tcp:%u unavailable: %s\n", tport, strerror(errno));
 	}
+	/* unix: the nucleus's own agent ("personality" nucleus), reached via portd */
+	if (upath) {
+		lfd[n] = listen_unix(upath);
+		if (lfd[n] >= 0) {
+			chmod(upath, 0600);
+			n++;
+		} else fprintf(stderr, "cym agent: unix:%s unavailable: %s\n", upath, strerror(errno));
+	}
 	if (!n) die("agent: no listeners");
-	fprintf(stderr, "cym agent: ready (vsock:%u tcp:%u)\n", vport, tport);
+	fprintf(stderr, "cym agent: ready (vsock:%u tcp:%u unix:%s)\n", vport, tport, upath ? upath : "-");
 
 	struct sigaction sa = {0};
 	sa.sa_handler = SIG_IGN;
@@ -598,16 +609,16 @@ __attribute__((noreturn)) static int agent_main(int argc, char **argv) {
 	signal(SIGPIPE, SIG_IGN);
 
 	for (;;) {
-		struct pollfd p[2] = {{lfd[0], POLLIN, 0}, {lfd[1], POLLIN, 0}};
-		if (poll(p, n, -1) < 0) continue;
+		struct pollfd p[3];
+		for (int i = 0; i < n; i++) p[i] = (struct pollfd){lfd[i], POLLIN, 0};
+		if (poll(p, (nfds_t)n, -1) < 0) continue;
 		for (int i = 0; i < n; i++) {
 			if (!(p[i].revents & POLLIN)) continue;
 			int c = accept4(lfd[i], NULL, NULL, SOCK_CLOEXEC);
 			if (c < 0) continue;
 			pid_t pid = fork();
 			if (pid == 0) {
-				close(lfd[0]);
-				if (n > 1) close(lfd[1]);
+				for (int j = 0; j < n; j++) close(lfd[j]);
 				agent_session(c);
 			}
 			close(c);

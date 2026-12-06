@@ -35,5 +35,10 @@ mkdir -p "$STORE/home/root" /home /run/cymira/personalities /run/cymira/routes /
 mount --bind "$STORE/home" /home
 # Distribute the current agent: personalities update themselves from here at
 # boot, so a nucleus upgrade upgrades every personality's agent too.
+mkdir -p /run/cymira/personalities/nucleus
+echo unix:/run/cymira/nucleus.sock > /run/cymira/personalities/nucleus/addr
+echo up > /run/cymira/personalities/nucleus/state
+echo nucleus > /run/cymira/personalities/nucleus/type
+echo 99 > /run/cymira/personalities/nucleus/priority
 mkdir -p /run/cymira/lib
-cp /usr/bin/cym /usr/share/cymira/cym.c /run/cymira/lib/
+cp /usr/bin/cym /usr/share/cymira/cym.c /usr/share/cymira/container-host.sh /run/cymira/lib/

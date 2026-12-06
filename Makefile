@@ -8,7 +8,7 @@ IMAGE   ?= cymira-os$(if $(PLATFORM),-$(subst /,-,$(PLATFORM)))
 PLATFORM?=
 OUT     ?= $(CURDIR)/out
 # Personalities to build into the store (each has personalities/<name>/build.sh).
-PERSONALITIES ?= alpine freebsd
+PERSONALITIES ?= alpine freebsd ubuntu
 
 .PHONY: all cym cym-win windows docker-cym-win docker-windows kernel guest-boot personalities nucleus store run test docker-image docker-build docker-run clean distclean
 

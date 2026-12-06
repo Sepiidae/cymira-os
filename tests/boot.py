@@ -48,12 +48,43 @@ class Console:
                 self.buf += data
 
     def run(self, cmd, timeout=60):
-        os.write(self.fd, cmd.encode() + b"\r")
-        out = self.expect(PROMPT, timeout).decode(errors="replace")
-        lines = out.replace("\r", "").split("\n")
-        return "\n".join(lines[1:]).strip()  # drop the echoed command
+        # Bracket the output with markers whose echoed form differs from their
+        # printed form (__S''__ vs __S__), so line wrapping and prompt redraws
+        # in the echo can't be mistaken for output.
+        wrapped = f"printf '%s\\n' __S''__; {cmd}; printf '%s\\n' __E''__"
+        os.write(self.fd, wrapped.encode() + b"\r")
+        out = self.expect(re.compile(rb"__E__\r*\n"), timeout).decode(errors="replace")
+        self.expect(PROMPT, 30)
+        # Our cursor-position replies can be echoed by the tty as ^[[r;cR.
+        out = re.sub(r"\^\[\[\d+;\d+R", "", out).replace("\r", "")
+        return out.rsplit("__S__\n", 1)[-1].strip()
+
+    def poweroff(self, timeout=180):
+        """Machine-level poweroff from the session; True if QEMU exited cleanly."""
+        try:
+            os.write(self.fd, b"poweroff\r")
+        except OSError:
+            return False
+        end = time.time() + timeout
+        while time.time() < end:
+            r, _, _ = select.select([self.fd], [], [], 1)
+            if r:
+                try:
+                    data = os.read(self.fd, 65536)
+                except OSError:
+                    data = b""
+                if data:
+                    self.log.write(data)
+                    self.log.flush()
+            pid, _ = os.waitpid(self.pid, os.WNOHANG)
+            if pid:
+                self.pid = None
+                return True
+        return False
 
     def close(self):
+        if self.pid is None:
+            return
         for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
                 os.kill(self.pid, sig)
@@ -89,6 +120,20 @@ FREEBSD_CHECKS = [
     ("cym exec freebsd sh -c 'apk --version'", r"^apk-tools", "freebsd: reverse route FreeBSD->Alpine via portd"),
     ("cym exec freebsd sh -c 'exit 42'; echo rc=$?", r"rc=42", "freebsd: exit status"),
 ]
+
+UBUNTU_CHECKS = [
+    ("cym exec ubuntu sh -c '. /etc/os-release; echo $ID'", r"^ubuntu$", "ubuntu: container personality answers"),
+    ("dpkg --version | head -1", r"Debian .dpkg. package management program", "ubuntu: transparent command (dpkg)"),
+    ("cym exec ubuntu hostname", r"^cymira$", "ubuntu: unified machine identity"),
+    ("echo a2u > /home/root/.t3; cym exec ubuntu cat /home/root/.t3", r"^a2u$", "ubuntu: shared home"),
+    ("cym exec ubuntu sh -c 'freebsd-version'", r"^\d+\.\d+-RELEASE", "ubuntu: route container->FreeBSD via portd"),
+    ("cym exec ubuntu sh -c 'exit 5'; echo rc=$?", r"rc=5", "ubuntu: exit status"),
+]
+
+
+def wait_up(c, name, limit=900):
+    st = c.run(f"i=0; while [ \"$(cat /run/cymira/personalities/{name}/state)\" != up ] && [ $i -lt {limit} ]; do sleep 2; i=$((i+2)); done; cat /run/cymira/personalities/{name}/state", timeout=limit + 60)
+    return st.strip().endswith("up")
 
 
 def run_checks(c, checks):
@@ -145,11 +190,26 @@ def main():
                     failed += 1
             else:
                 print("[SKIP] freebsd personality not built")
+            if c.run("cat /run/cymira/personalities/ubuntu/type 2>/dev/null") == "container":
+                if wait_up(c, "ubuntu"):
+                    failed += run_checks(c, UBUNTU_CHECKS)
+                else:
+                    print("[FAIL] ubuntu never came up")
+                    failed += 1
+            else:
+                print("[SKIP] ubuntu personality not built")
     except (TimeoutError, EOFError) as e:
         print(f"[FAIL] {e}")
         failed += 1
     finally:
         if "--keep" not in sys.argv:
+            if not args and not failed:
+                t2 = time.time()
+                ok = c.poweroff()
+                failed += not ok
+                print(f"[{'PASS' if ok else 'FAIL'}] machine poweroff from the session ({time.time() - t2:.0f}s)")
+            elif args:
+                c.poweroff(timeout=120)
             c.close()
     print(f"console log: {log}")
     sys.exit(1 if failed else 0)

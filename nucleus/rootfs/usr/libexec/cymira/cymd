@@ -110,14 +110,86 @@ qemu_args() {
   echo "$EXTRA_ARGS"
 }
 
+# Container personalities (TYPE=container) are hosted inside a Linux
+# personality (HOST=, default alpine) by /run/cymira/lib/container-host.sh,
+# using bubblewrap. The nucleus runs no container runtime. The container's
+# agent binds vsock port 5600+CID inside the host guest (vsock isn't
+# network-namespaced), so the nucleus reaches it at vsock:HOSTCID:5600+CID.
+# When the host uses the TCP transport, a hostfwd is added through the host's
+# QEMU monitor instead.
+HOSTSH=/run/cymira/lib/container-host.sh
+supervise_container() { # DIR
+  dir=$1
+  HP=$RUN/personalities/$HOST
+  port=$((5600 + CID))
+  rm -f "$P/addr"
+  while :; do
+    echo waiting > "$P/state"
+    while [ "$(cat "$HP/state" 2>/dev/null)" != up ]; do
+      [ -e $RUN/shutting-down ] && return; sleep 2
+    done
+    case "$(cat "$HP/addr")" in
+      vsock:*)
+        hcid=$(cut -d: -f2 "$HP/addr")
+        echo "vsock:$hcid:$port" > "$P/addr" ;;
+      tcp:*)
+        echo "hostfwd_add n0 tcp:127.0.0.1:$((6000 + CID))-:$port" |
+          socat - UNIX-CONNECT:"$HP/monitor.sock" >/dev/null 2>&1
+        echo "tcp:127.0.0.1:$((6000 + CID))" > "$P/addr" ;;
+    esac
+    echo booting > "$P/state"
+    log "$NAME: starting container in $HOST ($(cat "$P/addr"))"
+    if ! CYM_NOPTY=1 cym exec "$HOST" sh $HOSTSH exists "$NAME" </dev/null >/dev/null 2>&1; then
+      log "$NAME: unpacking rootfs into $HOST"
+      if ! CYM_NOPTY=1 cym exec "$HOST" sh $HOSTSH create "$NAME" < "$dir/$ROOTFS" >> "$P/console.log" 2>&1; then
+        log "$NAME: rootfs unpack failed; retrying in 30s"; sleep 30; continue
+      fi
+    fi
+    (
+      i=0
+      while [ $i -lt 600 ]; do
+        if probe_env CYM_NOPTY=1 cym exec "$NAME" true </dev/null >/dev/null 2>&1; then
+          echo up > "$P/state"; log "$NAME: up after ${i}s"
+          publish_routes "$NAME" "$PRIORITY"
+          exit 0
+        fi
+        sleep 1; i=$((i+1))
+      done
+      log "$NAME: agent never answered"
+    ) &
+    probe=$!
+    # This session *is* the container: it lives as long as the cym exec does.
+    CYM_NOPTY=1 cym exec "$HOST" sh $HOSTSH run "$NAME" "$port" </dev/null >> "$P/console.log" 2>&1
+    rc=$?
+    kill $probe 2>/dev/null
+    echo stopped > "$P/state"
+    [ -e $RUN/shutting-down ] && return
+    log "$NAME: container exited (rc=$rc), restarting in 5s"
+    sleep 5
+  done
+}
+
 supervise() { # DIR
   dir=$1
   NAME= TYPE=linux-vm DISK=rootfs.img DISK_FORMAT=raw SEED= MEM=512 CPUS=1 CID= AGENT=vsock
-  PRIORITY=50 EXTRA_ARGS= ROUTES= ONDEMAND=0 PROBE=true
+  PRIORITY=50 EXTRA_ARGS= ROUTES= ONDEMAND=0 PROBE=true HOST=alpine ROOTFS=rootfs.tar.gz
+  SHUTDOWN=
   . "$dir/personality.conf"
+  # How the nucleus asks this personality to power off cleanly (see shutdown).
+  if [ -z "$SHUTDOWN" ]; then
+    case "$TYPE" in
+      linux-vm)   SHUTDOWN="/sbin/poweroff" ;;
+      bsd-vm)     SHUTDOWN="/sbin/shutdown -p now" ;;
+      windows-vm) SHUTDOWN="shutdown /s /t 0" ;;
+    esac
+  fi
   P=$RUN/personalities/$NAME
   mkdir -p "$P"
   rm -f "$P/ondemand" "$P/wake"
+  echo "$PRIORITY" > "$P/priority"
+  echo "$TYPE" > "$P/type"
+  echo "$SHUTDOWN" > "$P/shutdown"
+  if [ "$TYPE" = container ]; then supervise_container "$dir"; return; fi
   # Some kernels (Alpine x86_64 linux-virt) lack vhost_vsock: fall back to
   # the TCP transport, which every agent also listens on.
   if [ "$AGENT" = vsock ] && [ ! -e /dev/vhost-vsock ]; then
@@ -175,6 +247,7 @@ supervise() { # DIR
     rc=$?
     kill $probe 2>/dev/null
     echo stopped > "$P/state"
+    [ -e $RUN/shutting-down ] && { log "$NAME: stopped for machine shutdown"; return; }
     if [ "$ONDEMAND" = 1 ]; then
       log "$NAME: stopped (rc=$rc); back to on demand"
       sleep 1

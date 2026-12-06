@@ -6,7 +6,7 @@ DEST=$OUT/store/personalities/alpine
 R=$(mktemp -d)
 log "building personality: alpine ($ARCH)"
 apk_root "$R" alpine-baselayout busybox busybox-binsh alpine-keys alpine-release apk-tools \
-  kmod libc-utils ca-certificates-bundle
+  kmod libc-utils ca-certificates-bundle bubblewrap
 extract_modules "$R"
 install -Dm755 "$OUT/bin/cym" "$R/usr/bin/cym"
 cp -a "$P/rootfs/." "$R/"

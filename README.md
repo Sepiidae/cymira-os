@@ -31,8 +31,8 @@ a small message layer stitches them together.
 ## Status
 
 Early, but two real operating systems already run as one machine on arm64.
-`make docker-build && make run` boots the nucleus. It starts **Alpine Linux**
-and **FreeBSD 15.1** under nested KVM and drops you into a shell (in Alpine,
+`make docker-build && make run` boots the nucleus. It starts **Alpine Linux**,
+**FreeBSD 15.1** and an **Ubuntu 26.04** container under nested KVM and drops you into a shell (in Alpine,
 the primary personality) within seconds. From that shell, `freebsd-version`,
 `pkg` and the other 780 or so FreeBSD commands just work, in pipelines with
 Linux commands and in the same `/home`. Inside FreeBSD, Alpine's commands
