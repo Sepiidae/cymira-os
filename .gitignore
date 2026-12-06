@@ -3,3 +3,4 @@ out/
 *.cpio.gz
 .DS_Store
 out-*/
+.claude/
