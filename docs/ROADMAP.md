@@ -38,5 +38,5 @@ GitHub issues are the source of truth; this file is a summary.
 
 ## M3: hardening
 - [ ] portd policy: which personality may call which
-- [ ] Flow control in the `cym` protocol (avoid head-of-line blocking on big bidirectional streams)
+- [x] Flow control: each direction has its own thread in client and agent (no more deadlock on big bidirectional streams)
 - [ ] Bare-metal boot (EFI stub + store on a real disk)

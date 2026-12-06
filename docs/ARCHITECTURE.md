@@ -180,6 +180,13 @@ frame   := u8 type u32 len payload
   O stdout  E stderr  X exit-status (final)         agent  -> client
 ```
 
+Each end runs the two directions independently. The client has a thread
+pumping stdin into `I` frames while the main thread reads output, and frame
+writes share a lock. The agent has a thread feeding the child's stdin while
+the main thread, the only writer to the connection, drains its output. A
+child that doesn't read its input therefore can't stall its output, and a
+slow consumer can't deadlock the session.
+
 If both ends of the client are a TTY, the agent allocates a pty and forwards
 window-size changes. Otherwise it uses pipes and forwards signals to the
 remote process group.

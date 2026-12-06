@@ -55,7 +55,7 @@ admit() {
      ! probe_env CYM_NOPTY=1 cym exec "$1" cmp -s /run/cymira/lib/cym.c /usr/local/src/cym/cym.c </dev/null 2>/dev/null; then
     log "$1: upgrading agent"
     probe_env CYM_NOPTY=1 cym exec "$1" sh -c 'cp /run/cymira/lib/cym.c /usr/local/src/cym/cym-new.c &&
-      cc -O2 -o /usr/bin/cym.new /usr/local/src/cym/cym-new.c &&
+      cc -O2 -pthread -o /usr/bin/cym.new /usr/local/src/cym/cym-new.c &&
       mv /usr/bin/cym.new /usr/bin/cym && mv /usr/local/src/cym/cym-new.c /usr/local/src/cym/cym.c &&
       daemon -f sh -c "sleep 1; service cymira restart"' </dev/null >> "$P/console.log" 2>&1 ||
       log "$1: agent upgrade failed"

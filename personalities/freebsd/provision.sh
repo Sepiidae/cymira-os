@@ -9,7 +9,7 @@ mkdir -p /usr/local/src/cym
 cat > /usr/local/src/cym/cym.c <<'CYM_EOF'
 @CYM_SOURCE@
 CYM_EOF
-cc -O2 -Wall -o /usr/bin/cym /usr/local/src/cym/cym.c || exit 1
+cc -O2 -Wall -pthread -o /usr/bin/cym /usr/local/src/cym/cym.c || exit 1
 
 # 2. One machine identity, and the same /home as every other personality.
 sysrc hostname=cymira
@@ -54,7 +54,7 @@ cymira_update() {
   [ -f $src ] || return 0
   cmp -s $src /usr/local/src/cym/cym.c && return 0
   cp $src /usr/local/src/cym/cym-new.c &&
-    cc -O2 -Wall -o /usr/bin/cym.new /usr/local/src/cym/cym-new.c &&
+    cc -O2 -Wall -pthread -o /usr/bin/cym.new /usr/local/src/cym/cym-new.c &&
     mv /usr/bin/cym.new /usr/bin/cym && mv /usr/local/src/cym/cym-new.c /usr/local/src/cym/cym.c
   return 0
 }

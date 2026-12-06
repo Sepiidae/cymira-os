@@ -69,6 +69,7 @@
 #include <sys/wait.h>
 #include <sys/un.h>
 #include <pwd.h>
+#include <pthread.h>
 #include <grp.h>
 #ifdef __linux__
 #include <linux/vm_sockets.h>
@@ -308,6 +309,30 @@ static int connect_portd_ex(const char **used, int via_relay) {
 }
 static int connect_portd(const char **used) { return connect_portd_ex(used, 1); }
 
+static pthread_mutex_t send_lock = PTHREAD_MUTEX_INITIALIZER;
+static int client_fd = -1;
+
+static int locked_frame(int fd, char type, const void *data, uint32_t len) {
+	pthread_mutex_lock(&send_lock);
+	int r = send_frame(fd, type, data, len);
+	pthread_mutex_unlock(&send_lock);
+	return r;
+}
+
+static void *stdin_pump(void *arg) {
+	static unsigned char ibuf[65536];
+	(void)arg;
+	for (;;) {
+		ssize_t r = read(STDIN_FILENO, ibuf, sizeof ibuf);
+		if (r > 0) {
+			if (locked_frame(client_fd, 'I', ibuf, (uint32_t)r) < 0) return NULL;
+		} else if (r == 0 || errno != EINTR) {
+			locked_frame(client_fd, 'I', NULL, 0);
+			return NULL;
+		}
+	}
+}
+
 static int client_exec(const char *personality, int argc, char **argv) {
 	const char *pa = "", *direct = getenv("CYMIRA_DIRECT");
 	int fd;
@@ -370,8 +395,18 @@ static int client_exec(const char *personality, int argc, char **argv) {
 	}
 	signal(SIGPIPE, SIG_IGN);
 
+	/* Each direction runs independently so neither can block the other:
+	 * a thread pumps stdin -> 'I' frames; this thread reads output frames
+	 * and forwards window changes and signals. Frame writes share a lock. */
 	static unsigned char buf[65536];
-	int stdin_open = 1;
+	client_fd = fd;
+	sigset_t block, old;
+	sigfillset(&block);
+	pthread_sigmask(SIG_BLOCK, &block, &old); /* signals go to this thread */
+	pthread_t pump;
+	if (pthread_create(&pump, NULL, stdin_pump, NULL) != 0) die("pthread_create failed");
+	pthread_detach(pump);
+	pthread_sigmask(SIG_SETMASK, &old, NULL);
 	for (;;) {
 		if (got_winch) {
 			got_winch = 0;
@@ -379,27 +414,18 @@ static int client_exec(const char *personality, int argc, char **argv) {
 			ioctl(STDIN_FILENO, TIOCGWINSZ, &ws);
 			put16(w, ws.ws_row);
 			put16(w + 2, ws.ws_col);
-			send_frame(fd, 'W', w, 4);
+			locked_frame(fd, 'W', w, 4);
 		}
 		if (got_sig) {
 			unsigned char s = (unsigned char)got_sig;
 			got_sig = 0;
-			send_frame(fd, 'S', &s, 1);
+			locked_frame(fd, 'S', &s, 1);
 		}
-		struct pollfd p[2] = {{fd, POLLIN, 0}, {STDIN_FILENO, POLLIN, 0}};
-		int n = poll(p, stdin_open ? 2 : 1, -1);
+		struct pollfd p[1] = {{fd, POLLIN, 0}};
+		int n = poll(p, 1, -1);
 		if (n < 0) {
 			if (errno == EINTR) continue;
 			die("poll: %s", strerror(errno));
-		}
-		if (stdin_open && (p[1].revents & (POLLIN | POLLHUP | POLLERR))) {
-			ssize_t r = read(STDIN_FILENO, buf, sizeof buf);
-			if (r > 0) {
-				if (send_frame(fd, 'I', buf, (uint32_t)r) < 0) break;
-			} else if (r == 0 || (r < 0 && errno != EINTR && errno != EAGAIN)) {
-				stdin_open = 0;
-				send_frame(fd, 'I', NULL, 0);
-			}
 		}
 		if (p[0].revents & (POLLIN | POLLHUP | POLLERR)) {
 			char type;
@@ -420,6 +446,43 @@ static int client_exec(const char *personality, int argc, char **argv) {
 }
 
 /* ---------- agent ---------- */
+
+struct agent_in {
+	int conn, in_w, master, pty;
+	pid_t child;
+	volatile int conn_open;
+};
+
+static void *agent_input(void *arg) {
+	struct agent_in *a = arg;
+	static unsigned char ibuf[65536];
+	for (;;) {
+		char type;
+		uint32_t len;
+		if (recv_frame(a->conn, &type, ibuf, sizeof ibuf, &len) < 0) {
+			/* client went away: hang up the session */
+			a->conn_open = 0;
+			kill(-a->child, SIGHUP);
+			return NULL;
+		}
+		if (type == 'I') {
+			if (len) {
+				if (a->in_w >= 0 && write_all(a->in_w, ibuf, len) < 0 && !a->pty) {
+					close(a->in_w);
+					a->in_w = -1;
+				}
+			} else if (!a->pty && a->in_w >= 0) {
+				close(a->in_w);
+				a->in_w = -1;
+			}
+		} else if (type == 'W' && len == 4 && a->pty) {
+			struct winsize w = {get16(ibuf), get16(ibuf + 2), 0, 0};
+			ioctl(a->master, TIOCSWINSZ, &w);
+		} else if (type == 'S' && len == 1) {
+			kill(-a->child, ibuf[0]);
+		}
+	}
+}
 
 static void agent_session(int conn) {
 	unsigned char hdr[20];
@@ -502,12 +565,17 @@ static void agent_session(int conn) {
 		in_w = pin[1]; out_r = pout[0]; err_r = perr[0];
 	}
 
+	/* The input direction (client -> child) runs in its own thread so a
+	 * child that isn't reading its stdin can never stop us from draining its
+	 * output, and vice versa. This thread is the only writer to conn. */
 	static unsigned char buf[65536];
-	int conn_open = 1;
+	struct agent_in ai = {conn, in_w, master, pty, child, 1};
+	pthread_t inth;
+	if (pthread_create(&inth, NULL, agent_input, &ai) != 0) _exit(1);
+	pthread_detach(inth);
 	while (out_r >= 0 || err_r >= 0) {
 		struct pollfd p[3];
-		int np = 0, iconn = -1, iout = -1, ierr = -1;
-		if (conn_open) { iconn = np; p[np++] = (struct pollfd){conn, POLLIN, 0}; }
+		int np = 0, iout = -1, ierr = -1;
 		if (out_r >= 0) { iout = np; p[np++] = (struct pollfd){out_r, POLLIN, 0}; }
 		if (err_r >= 0) { ierr = np; p[np++] = (struct pollfd){err_r, POLLIN, 0}; }
 		if (poll(p, np, -1) < 0) {
@@ -527,29 +595,6 @@ static void agent_session(int conn) {
 			if (r > 0) send_frame(conn, 'E', buf, (uint32_t)r);
 			else if (r == 0 || errno != EINTR) { close(err_r); err_r = -1; }
 		}
-		if (iconn >= 0 && p[iconn].revents) {
-			char type;
-			uint32_t len;
-			if (recv_frame(conn, &type, buf, sizeof buf, &len) < 0) {
-				/* client went away: hang up the session */
-				conn_open = 0;
-				kill(-child, SIGHUP);
-				continue;
-			}
-			if (type == 'I') {
-				if (len) {
-					if (in_w >= 0) write_all(in_w, buf, len);
-				} else if (!pty && in_w >= 0) {
-					close(in_w);
-					in_w = -1;
-				}
-			} else if (type == 'W' && len == 4 && pty) {
-				struct winsize w = {get16(buf), get16(buf + 2), 0, 0};
-				ioctl(master, TIOCSWINSZ, &w);
-			} else if (type == 'S' && len == 1) {
-				kill(-child, buf[0]);
-			}
-		}
 	}
 
 	int st = 0;
@@ -558,7 +603,7 @@ static void agent_session(int conn) {
 	                : WIFSIGNALED(st) ? 128u + (uint32_t)WTERMSIG(st) : 255u;
 	unsigned char c[4];
 	put32(c, code);
-	if (conn_open) send_frame(conn, 'X', c, 4);
+	if (ai.conn_open) send_frame(conn, 'X', c, 4);
 	_exit(0);
 }
 

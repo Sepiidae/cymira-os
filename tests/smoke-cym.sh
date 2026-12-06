@@ -4,7 +4,7 @@
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d)
 CYM=$T/cym
-gcc -Wall -Wextra -Werror -Os -static -o "$CYM" "$ROOT/src/cym/cym.c" || exit 1
+gcc -Wall -Wextra -Werror -Os -static -pthread -o "$CYM" "$ROOT/src/cym/cym.c" || exit 1
 export CYMIRA_RUN=$T/run CYM_NOPTY=1
 mkdir -p $CYMIRA_RUN/personalities/demo $CYMIRA_RUN/routes
 echo tcp:127.0.0.1:15555 > $CYMIRA_RUN/personalities/demo/addr
@@ -34,6 +34,9 @@ $CYM exec nope true 2>/dev/null; check "unknown personality" 127 $?
 $CYM exec demo sh -c 'kill -TERM $$'; check "signal exit" 143 $?
 head -c 3000000 /dev/urandom > $T/big
 $CYM exec demo cat < $T/big | cmp -s - $T/big; check "3MB round trip" 0 $?
+# Flow control: a big stream whose consumer starts late used to deadlock
+# (both ends blocked writing). Each direction now has its own thread.
+check "300MB with late consumer" "300000000" "$(head -c 300000000 /dev/zero | timeout 120 $CYM exec demo cat | (sleep 3; wc -c) | tr -d ' ')"
 check "portd over tcp" "viatcp" "$(CYMIRA_PORTD=tcp:127.0.0.1:15554 $CYM exec demo echo viatcp)"
 # Security: an agent only serves the nucleus. With the default allow-list
 # (10.0.2.2, the QEMU host alias), a local peer must be refused.
