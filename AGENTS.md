@@ -16,6 +16,9 @@ machine. Read `README.md`, then `docs/ARCHITECTURE.md`, before changing anything
    prompts, exit codes) must look identical whichever personality it comes from.
 4. **One small binary for IPC.** `src/cym/cym.c` is dependency-free C99 + POSIX
    and must stay portable to FreeBSD (no Linux-only calls outside `#ifdef __linux__`).
+   Windows gets its own agent, `src/cym/cym_win.c` (mingw-w64, same wire
+   protocol); never add `#ifdef _WIN32` to `cym.c`. A protocol change must
+   land in both files.
 5. **Both arches.** Everything must build for `aarch64` and `x86_64`.
 
 ## Build and test
@@ -25,6 +28,8 @@ make docker-build PLATFORM=linux/amd64
 make run                       # interactive boot (Ctrl-a x quits)
 tests/boot.py                  # automated boot + acceptance checks (must pass)
 tests/boot.py 'cmd' 'cmd2'     # boot and run ad-hoc commands in the session
+make docker-cym-win            # out/bin/cym-agent.exe (amd64 container: mingw is x86_64-only)
+make docker-windows WINDOWS_ISO=/path.iso   # opt-in Windows personality (docs/WINDOWS.md)
 ```
 Build scripts run **inside the container** (they use `apk --root`, `mkfs.ext4 -d`).
 `out/` may be on a case-insensitive filesystem (macOS). Never extract the kernel
@@ -38,12 +43,15 @@ module tree there; use `extract_modules` from `scripts/common.sh` into a temp di
 
 ## Adding a personality
 1. Create `personalities/<name>/` with `personality.conf` (unique `CID`,
-   `PRIORITY`, `TYPE`) and a `build.sh` that writes
+   `PRIORITY`, `TYPE`; optional `AGENT=tcp`, `ROUTES=` allowlist, `ONDEMAND=1`,
+   `PROBE=` readiness command) and a `build.sh` that writes
    `$OUT/store/personalities/<name>/{personality.conf,<disk>}`.
 2. The guest must run `cym agent` (vsock 5555, or `-t` TCP), mount `cymhome`
    at `/home`, mount `cymrun` read-only at `/run/cymira`, set hostname
    `cymira`, and append `/run/cymira/bin` to the end of `PATH`.
-3. Add its build to the `personalities` target in the `Makefile`, and extend `tests/boot.py`.
+3. Add its build to the `personalities` target in the `Makefile` (or an opt-in
+   target, like `windows`, if it needs user-supplied media), and extend
+   `tests/boot.py` (skipping the checks when an opt-in personality isn't built).
 
 ## Workflow
 - Track work in GitHub issues (`Sepiidae/cymira-os`); reference them in commits.

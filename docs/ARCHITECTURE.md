@@ -36,17 +36,43 @@ not by kernel size.
 3. init starts `cym portd` (unix socket `/run/cymira/portd.sock` plus vsock port 5554).
 4. init starts `cymd`. For each `/cymira/personalities/*/personality.conf`,
    it supervises a QEMU process (KVM if `/dev/kvm` exists, TCG otherwise).
-   It probes the guest agent until it answers, then marks the personality
-   `up` and publishes its commands as routes.
+   It probes the guest agent until it answers (directly, `CYMIRA_DIRECT`,
+   running the personality's `PROBE` command, default `true`), then marks the
+   personality `up` and publishes its commands as routes. On-demand
+   personalities (`ONDEMAND=1`, e.g. Windows) are not booted here; see below.
 5. init starts `session` on the console. It waits for the `PRIMARY`
    personality and runs `cym exec $PRIMARY /bin/sh -l`, so the user lands
    directly in that OS.
+
+## Personality types
+
+| `TYPE` | Boot | Agent |
+|---|---|---|
+| `linux-vm` | nucleus kernel + `guest-boot` initramfs, rootfs on virtio-blk | `cym agent`, vsock |
+| `bsd-vm` | the guest's own loader (UEFI on aarch64) | `cym agent -t`, TCP via hostfwd |
+| `windows-vm` | UEFI (`edk2-<arch>-code.fd` + the personality's `efivars.fd` NVRAM), Hyper-V enlightenments under KVM | `cym-agent.exe` (`src/cym/cym_win.c`) service, TCP via hostfwd |
+
+A TCP agent is reached at `127.0.0.1:(6000+CID)` in the nucleus, forwarded
+by QEMU slirp to guest port 5555.
+
+### Routes allowlist and on-demand boot
+
+- `ROUTES="a b.exe"` in `personality.conf` publishes exactly these commands
+  (lower-cased, `.exe` stripped) instead of listing the guest's `PATH`.
+- `ONDEMAND=1` (requires `ROUTES`): `cymd` publishes the routes at startup,
+  sets the state to `ondemand`, creates `personalities/NAME/ondemand` and the
+  FIFO `personalities/NAME/wake`, and blocks reading the FIFO. When a client
+  asks portd for that personality and it isn't `up`, portd writes to the FIFO
+  and holds the client (before sending the status byte, up to 900 s) until the
+  state reads `up`. The first command therefore just takes as long as the
+  boot. When the VM powers off, `cymd` goes back to `ondemand`. The wire
+  protocol is unchanged. (Suspend-when-idle is not implemented yet.)
 
 ## The store (`store.img`, ext4)
 
 ```
 /cymira/kernel/{vmlinuz,guest-boot.cpio.gz}
-/cymira/personalities/<name>/{personality.conf,rootfs.img}
+/cymira/personalities/<name>/{personality.conf,rootfs.img|disk.qcow2,...}
 /cymira/home/            -> shared by every personality as /home (virtio-9p)
 ```
 
@@ -56,6 +82,8 @@ not by kernel size.
 portd.sock                         nucleus-local broker socket
 personalities/<name>/addr          vsock:CID:5555 | tcp:HOST:PORT
 personalities/<name>/{state,priority,type,console.log,qemu.log,monitor.sock}
+                                   state: booting|up|stopped|ondemand|unsupported
+personalities/<name>/{ondemand,wake}  on-demand marker + wake-up FIFO (ONDEMAND=1)
 routes/<cmd>                       name of the personality that provides <cmd>
 bin/<cmd> -> /usr/bin/cym          trampolines (last on every personality's PATH)
 cymd.log
@@ -81,6 +109,16 @@ frame   := u8 type u32 len payload
 If both ends of the client are a TTY, the agent allocates a pty and forwards
 window-size changes. Otherwise it uses pipes and forwards signals to the
 remote process group.
+
+The Windows agent (`src/cym/cym_win.c`) implements the same protocol with
+ConPTY, `CreateProcessW` (argv re-quoted per `CommandLineToArgvW` rules) and a
+Job Object per session. SIGINT becomes Ctrl-C, other signals terminate the
+job with exit status 128+n. `/home/...` cwds map to `C:\home\...`, anything
+else to the profile directory (with a warning on stderr). Only `TERM`, `LANG`,
+`LC_ALL`, `COLORTERM` and `CYMIRA_SESSION` cross over from the client env.
+Exit codes above 255 are truncated to the low byte (non-zero never becomes 0),
+and NTSTATUS crash codes map to 128 + the matching POSIX signal. Details are in
+the file's header comment and `docs/WINDOWS.md`.
 
 From inside a guest, `/run/cymira/portd.sock` is visible over 9p but can't be
 connected to, so the client falls back to `vsock:2:5554` (the nucleus as seen

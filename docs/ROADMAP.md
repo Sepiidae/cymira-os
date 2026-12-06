@@ -15,6 +15,15 @@ GitHub issues are the source of truth; this file is a summary.
 - [ ] Verify the x86_64 nucleus boots (q35 + SeaBIOS) and CI covers both arches
 - [ ] Container personalities (OCI rootfs run by crun inside a Linux personality, or by the nucleus)
 
+## M1.5: Windows personality (opt-in, docs/WINDOWS.md)
+- [x] `TYPE=windows-vm` in cymd (UEFI/OVMF, Hyper-V enlightenments, TCP agent), `ROUTES=` allowlist, `ONDEMAND=1` boot on first use (implemented, not boot-tested)
+- [x] `personalities/windows`: unattended install from a user-supplied ISO, virtio-win drivers, WinFsp, agent service; `make docker-windows` (implemented, not boot-tested)
+- [x] `src/cym/cym_win.c` agent: ConPTY, Job Objects, cwd/exit-code mapping (cross-compiles; protocol smoke test under wine, see WINDOWS.md)
+- [ ] Boot-test with a real Windows Server ISO under KVM; extend `tests/boot.py` checks as needed
+- [ ] `/home` over virtio-fs (`virtiofsd` in the nucleus) mounted at `C:\home`
+- [ ] Suspend the on-demand VM when idle (snapshot save/restore)
+- [ ] Windows -> other-OS trampolines; aarch64 Windows; RemoteApp GUI
+
 ## M2: deepen the illusion
 - [ ] Single network identity: nucleus bridge `cym0` + NAT instead of per-guest slirp
 - [ ] Unified users/UIDs across personalities; the agent runs commands as the calling user

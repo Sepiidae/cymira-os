@@ -51,6 +51,11 @@ make docker-run            # boots inside the container (TCG; slow but portable)
 tests/boot.py              # automated boot + acceptance checks
 ```
 
+A Windows personality is opt-in, because you supply the install ISO:
+`make docker-windows WINDOWS_ISO=/path/to/windows.iso` (x86_64; see
+[docs/WINDOWS.md](docs/WINDOWS.md); implemented but not yet boot-tested). It
+boots on demand, the first time you run one of its commands (`cmd`, `pwsh`...).
+
 To exit QEMU, press `Ctrl-a x`. To build the other architecture, use
 `make docker-build PLATFORM=linux/amd64` (or `linux/arm64`). The nucleus
 always matches the container's architecture.
@@ -74,6 +79,7 @@ the working directory and the exit status all carry across.
 | Path | What it is |
 |------|------------|
 | `src/cym/cym.c` | `cym`: guest agent, port broker, client, trampoline (one static binary) |
+| `src/cym/cym_win.c` | `cym-agent.exe`: the guest agent for Windows personalities (same protocol) |
 | `nucleus/rootfs/` | nucleus overlay: inittab, `rc.nucleus`, `cymd` supervisor, console session |
 | `guest-boot/init` | tiny early-boot initramfs shared by Linux guest personalities |
 | `personalities/<name>/` | personality descriptor + build script + rootfs overlay |
