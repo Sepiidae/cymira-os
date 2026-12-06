@@ -41,6 +41,10 @@ class Console:
                     raise EOFError("console closed")
                 self.log.write(data)
                 self.log.flush()
+                # busybox ash asks for the cursor position (DSR) before each
+                # prompt and waits for the answer; reply like a terminal would.
+                if b"\x1b[6n" in data:
+                    os.write(self.fd, b"\x1b[1;1R")
                 self.buf += data
 
     def run(self, cmd, timeout=60):
