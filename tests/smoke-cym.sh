@@ -31,4 +31,12 @@ $CYM exec demo sh -c 'kill -TERM $$'; check "signal exit" 143 $?
 head -c 3000000 /dev/urandom > $T/big
 $CYM exec demo cat < $T/big | cmp -s - $T/big; check "3MB round trip" 0 $?
 check "portd over tcp" "viatcp" "$(CYMIRA_PORTD=tcp:127.0.0.1:15554 $CYM exec demo echo viatcp)"
+check "direct to agent" "direct" "$(CYMIRA_DIRECT=tcp:127.0.0.1:15555 $CYM exec any echo direct)"
+# On-demand: portd wakes the supervisor through the FIFO and holds the client
+# until state is "up" (a stand-in for cymd does the boot here).
+OD=$CYMIRA_RUN/personalities/od
+mkdir -p $OD && echo tcp:127.0.0.1:15555 > $OD/addr && echo ondemand > $OD/state
+: > $OD/ondemand && mkfifo $OD/wake
+( read -r _ < $OD/wake; echo booting > $OD/state; sleep 2; echo up > $OD/state ) &
+check "on-demand boot" "woke" "$($CYM exec od echo woke)"
 exit $fail

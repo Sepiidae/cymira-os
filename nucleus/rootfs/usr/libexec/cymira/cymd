@@ -1,6 +1,12 @@
 #!/bin/sh
 # cymd - personality supervisor. Boots every personality in the store, waits
 # for its agent to answer over vsock, then publishes its commands as routes.
+#
+# On-demand personalities (ONDEMAND=1, e.g. Windows) are not booted at
+# startup. Their ROUTES allowlist is published immediately and the supervisor
+# blocks reading the FIFO $RUN/personalities/NAME/wake. portd writes to it when
+# a client asks for the personality while it isn't up, then holds the client
+# until the state becomes "up" (see portd_session in src/cym/cym.c).
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 . /etc/cymira/nucleus.conf
 RUN=/run/cymira
@@ -15,11 +21,27 @@ esac
 
 log() { echo "cymd: $*" > /dev/kmsg; echo "$(date +%T) $*" >> $RUN/cymd.log; }
 
+# route_names NAME : the commands personality NAME provides, one per line.
+# With ROUTES= (an allowlist, used for Windows) the guest is not asked; names
+# are lower-cased and a trailing .exe is stripped, since Windows is
+# case-insensitive and finds foo.exe when asked for foo.
+route_names() {
+  if [ -n "$ROUTES" ]; then
+    for c in $ROUTES; do echo "$c"; done | tr 'A-Z' 'a-z' | sed 's/\.exe$//'
+  else
+    probe_env CYM_NOPTY=1 cym exec "$1" sh -c \
+      'for d in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do [ -d $d ] && ls -1 $d; done' \
+      2>/dev/null
+  fi
+}
+
+# probe_env CMD... : run CMD talking straight to this personality's agent
+# (CYMIRA_DIRECT), bypassing portd, which holds on-demand sessions until "up".
+probe_env() { CYMIRA_DIRECT=$(cat "$P/addr") env "$@"; }
+
 publish_routes() { # NAME PRIORITY
   name=$1 prio=$2
-  CYM_NOPTY=1 cym exec "$name" sh -c \
-    'for d in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do [ -d $d ] && ls -1 $d; done' \
-    2>/dev/null | sort -u | while read -r c; do
+  route_names "$name" | sort -u | while read -r c; do
       case "$c" in ''|*/*|.*|cym) continue ;; esac
       r=$RUN/routes/$c
       if [ -f "$r" ]; then
@@ -39,7 +61,11 @@ qemu_args() {
   dir=$1
   netdev="user,id=n0"
   [ "$AGENT" = tcp ] && netdev="$netdev,hostfwd=tcp:127.0.0.1:$((6000 + CID))-:5555"
-  echo "-name $NAME -nodefaults -M $MACHINE -accel $ACCEL -cpu $CPU -m $MEM -smp $CPUS"
+  cpu=$CPU
+  # Hyper-V enlightenments: Windows is much faster (and quieter) with them.
+  [ "$TYPE" = windows-vm ] && [ "$ACCEL" = kvm ] && [ "$ARCH" = x86_64 ] &&
+    cpu="$cpu,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time"
+  echo "-name $NAME -nodefaults -M $MACHINE -accel $ACCEL -cpu $cpu -m $MEM -smp $CPUS"
   echo "-display none -no-reboot"
   echo "-netdev $netdev -device virtio-net-pci,netdev=n0"
   echo "-fsdev local,id=home,path=$STORE/home,security_model=passthrough"
@@ -58,6 +84,23 @@ qemu_args() {
       [ "$ARCH" = aarch64 ] && echo "-bios /usr/share/qemu/edk2-aarch64-code.fd"
       [ -n "$SEED" ] && [ -f "$dir/$SEED" ] && echo "-drive file=$dir/$SEED,if=virtio,format=raw,readonly=on"
       ;;
+    windows-vm)
+      # UEFI: read-only firmware code + the personality's own writable NVRAM
+      # (efivars.fd, made by the build from the matching vars template).
+      # Without NVRAM, fall back to -bios: Windows still boots through
+      # \EFI\BOOT\BOOTX64.EFI, it just can't persist boot entries.
+      fw=/usr/share/qemu/edk2-$ARCH-code.fd
+      if [ -f "$dir/efivars.fd" ]; then
+        echo "-drive if=pflash,format=raw,readonly=on,file=$fw"
+        echo "-drive if=pflash,format=raw,file=$dir/efivars.fd"
+      else
+        echo "-bios $fw"
+      fi
+      echo "-rtc base=localtime"
+      # A display adapter (never shown: -display none) keeps Windows happy and
+      # lets a VNC/RDP view be added later via EXTRA_ARGS.
+      case "$ARCH" in x86_64) echo "-device VGA" ;; aarch64) echo "-device ramfb" ;; esac
+      ;;
   esac
   echo "$EXTRA_ARGS"
 }
@@ -65,27 +108,44 @@ qemu_args() {
 supervise() { # DIR
   dir=$1
   NAME= TYPE=linux-vm DISK=rootfs.img DISK_FORMAT=raw SEED= MEM=512 CPUS=1 CID= AGENT=vsock
-  PRIORITY=50 EXTRA_ARGS=
+  PRIORITY=50 EXTRA_ARGS= ROUTES= ONDEMAND=0 PROBE=true
   . "$dir/personality.conf"
   P=$RUN/personalities/$NAME
   mkdir -p "$P"
+  rm -f "$P/ondemand" "$P/wake"
   case "$AGENT" in
     vsock) echo "vsock:$CID:5555" > "$P/addr" ;;
     tcp)   echo "tcp:127.0.0.1:$((6000 + CID))" > "$P/addr" ;;
   esac
   echo "$PRIORITY" > "$P/priority"
   echo "$TYPE" > "$P/type"
-  case "$TYPE" in linux-vm|bsd-vm) ;; *)
+  case "$TYPE" in linux-vm|bsd-vm|windows-vm) ;; *)
     log "$NAME: unsupported type $TYPE"; echo unsupported > "$P/state"; return ;;
   esac
+  if [ "$ONDEMAND" = 1 ] && [ -z "$ROUTES" ]; then
+    log "$NAME: ONDEMAND=1 needs a ROUTES= allowlist; booting it now instead"
+    ONDEMAND=0
+  fi
+  if [ "$ONDEMAND" = 1 ]; then
+    mkfifo -m 600 "$P/wake" && : > "$P/ondemand"
+    publish_routes "$NAME" "$PRIORITY"
+  fi
   while :; do
+    if [ "$ONDEMAND" = 1 ]; then
+      echo ondemand > "$P/state"
+      log "$NAME: on demand; waiting for first use"
+      # Blocks until portd opens the FIFO and writes a byte.
+      read -r _ < "$P/wake"
+      log "$NAME: woken by first use"
+    fi
     echo booting > "$P/state"
     log "$NAME: booting ($TYPE, $ACCEL, ${MEM}M, agent=$AGENT)"
     (
       # readiness probe: the agent answers once the personality is up
       i=0
       while [ $i -lt 1800 ]; do
-        if CYM_NOPTY=1 cym exec "$NAME" true </dev/null 2>/dev/null; then
+        # shellcheck disable=SC2086
+        if probe_env CYM_NOPTY=1 cym exec "$NAME" $PROBE </dev/null >/dev/null 2>&1; then
           echo up > "$P/state"; log "$NAME: up after ${i}s"
           publish_routes "$NAME" "$PRIORITY"
           exit 0
@@ -104,8 +164,13 @@ supervise() { # DIR
     rc=$?
     kill $probe 2>/dev/null
     echo stopped > "$P/state"
-    log "$NAME: stopped (rc=$rc), restarting in 5s"
-    sleep 5
+    if [ "$ONDEMAND" = 1 ]; then
+      log "$NAME: stopped (rc=$rc); back to on demand"
+      sleep 1
+    else
+      log "$NAME: stopped (rc=$rc), restarting in 5s"
+      sleep 5
+    fi
   done
 }
 

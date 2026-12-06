@@ -12,9 +12,12 @@ install -Dm755 "$OUT/bin/cym" "$R/usr/bin/cym"
 install -Dm644 "$ROOT/src/cym/cym.c" "$R/usr/share/cymira/cym.c"
 cp -a "$ROOT/nucleus/rootfs/." "$R/"
 ln -sf /sbin/init "$R/init"
-# The nucleus never needs these; keep it small.
+# The nucleus never needs these; keep it small. Keep only this arch's UEFI
+# firmware code (edk2-aarch64-code.fd: bsd-vm/windows-vm on aarch64;
+# edk2-x86_64-code.fd: windows-vm on x86_64). NVRAM (vars) templates are
+# copied into each personality by its build, never shipped in the nucleus.
 rm -rf "$R/etc/apk" "$R/lib/apk" "$R/var/cache/apk" "$R/usr/share/man" "$R/usr/share/doc"
-find "$R/usr/share/qemu" -maxdepth 1 \( -name '*.img' -o \( -name 'edk2-*' ! -name 'edk2-aarch64-code.fd' \) -o -name 'openbios*' \
+find "$R/usr/share/qemu" -maxdepth 1 \( -name '*.img' -o \( -name 'edk2-*' ! -name "edk2-$QEMU_ARCH-code.fd" \) -o -name 'openbios*' \
   -o -name 'skiboot*' -o -name 'u-boot*' -o -name 'opensbi*' -o -name 'slof*' \
   -o -name 'palcode*' -o -name 'hppa*' -o -name 's390*' -o -name 'qemu_vga.ndrv' \) \
   -exec rm -rf {} + 2>/dev/null || true

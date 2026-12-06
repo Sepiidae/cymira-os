@@ -24,6 +24,13 @@
  *
  * Clients reach portd at $CYMIRA_PORTD, else unix:$CYMIRA_RUN/portd.sock if it
  * exists, else vsock:2:5554 (the nucleus as seen from a guest).
+ * CYMIRA_DIRECT=ADDR skips portd and talks to the agent at ADDR (cymd's
+ * readiness probe uses it).
+ *
+ * On-demand personalities (a file $CYMIRA_RUN/personalities/NAME/ondemand
+ * exists) are booted by the first session that asks for them: portd writes to
+ * the FIFO .../NAME/wake (cymd blocks reading it) and holds the client until
+ * .../NAME/state reads "up". The wire protocol is unchanged.
  *
  * Wire protocol (all integers big-endian):
  *   route    := "CYMR" str personality     client -> portd, then request...
@@ -72,6 +79,7 @@
 #define FLAG_PTY 1u
 #define MAX_STR (1u << 20)
 #define MAX_ITEMS 4096
+#define ONDEMAND_WAIT 900 /* seconds portd holds a client while a personality boots */
 
 static const char *run_dir(void) {
 	const char *r = getenv("CYMIRA_RUN");
@@ -292,12 +300,16 @@ static int connect_portd(const char **used) {
 }
 
 static int client_exec(const char *personality, int argc, char **argv) {
-	const char *pa = "";
-	int fd = connect_portd(&pa);
-	if (fd < 0) die("cannot reach port broker at %s: %s", pa, strerror(errno));
-	if (write_all(fd, CYM_ROUTE_MAGIC, 4) < 0 || send_str(fd, personality) < 0)
-		die("send failed");
-	{
+	const char *pa = "", *direct = getenv("CYMIRA_DIRECT");
+	int fd;
+	if (direct && *direct) {
+		if ((fd = connect_addr(direct)) < 0)
+			die("cannot reach agent at %s: %s", direct, strerror(errno));
+	} else {
+		fd = connect_portd(&pa);
+		if (fd < 0) die("cannot reach port broker at %s: %s", pa, strerror(errno));
+		if (write_all(fd, CYM_ROUTE_MAGIC, 4) < 0 || send_str(fd, personality) < 0)
+			die("send failed");
 		unsigned char ok;
 		if (read_all(fd, &ok, 1) < 0) die("port broker hung up");
 		if (ok != 0) die("personality '%s' is unknown or unreachable", personality);
@@ -629,6 +641,33 @@ static void splice_fds(int a, int b) {
 	}
 }
 
+/* If NAME is an on-demand personality that isn't up, wake cymd (FIFO) and wait
+ * until it is. Gives up if the client hangs up or after ONDEMAND_WAIT seconds.
+ * Returns 0 when the personality may be connected to. */
+static int ondemand_wait(int c, const char *name) {
+	char path[512], st[64];
+	snprintf(path, sizeof path, "%s/personalities/%s/ondemand", run_dir(), name);
+	if (access(path, F_OK) < 0) return 0;
+	for (int i = 0; i < ONDEMAND_WAIT; i++) {
+		snprintf(path, sizeof path, "%s/personalities/%s/state", run_dir(), name);
+		if (read_file(path, st, sizeof st) == 0 && !strcmp(st, "up")) return 0;
+		if (i % 5 == 0) {
+			/* No reader (ENXIO) means cymd is already booting it. */
+			snprintf(path, sizeof path, "%s/personalities/%s/wake", run_dir(), name);
+			int w = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+			if (w >= 0) {
+				(void)!write(w, "\n", 1);
+				close(w);
+			}
+		}
+		/* The client sends nothing until it gets the status byte, so
+		 * readability here means it hung up. */
+		struct pollfd p = {c, POLLIN, 0};
+		if (poll(&p, 1, 1000) > 0) return -1;
+	}
+	return -1;
+}
+
 static void portd_session(int c) {
 	unsigned char m[4];
 	char addr[256];
@@ -637,6 +676,7 @@ static void portd_session(int c) {
 	char *name = recv_str(c);
 	if (!name || !*name || strchr(name, '/') || name[0] == '.') { write_all(c, &fail, 1); _exit(1); }
 	if (lookup_personality(name, addr, sizeof addr) < 0) { write_all(c, &fail, 1); _exit(1); }
+	if (ondemand_wait(c, name) < 0) { write_all(c, &fail, 1); _exit(1); }
 	int t = connect_addr(addr);
 	if (t < 0) { write_all(c, &fail, 1); _exit(1); }
 	write_all(c, &ok, 1);

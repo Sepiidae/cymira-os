@@ -89,14 +89,29 @@ FREEBSD_CHECKS = [
 
 def run_checks(c, checks):
     failed = 0
-    for cmd, rx, desc in checks:
-        out = c.run(cmd)
+    for cmd, rx, desc, *timeout in checks:
+        out = c.run(cmd, timeout=timeout[0] if timeout else 60)
         ok = re.search(rx, out, re.M) is not None
         failed += not ok
         print(f"[{'PASS' if ok else 'FAIL'}] {desc}")
         if not ok:
             print(f"    $ {cmd}\n    {out!r}")
     return failed
+
+
+# Windows is opt-in (make windows); these run only when it was built.
+WINDOWS_BUILT = os.path.isfile(os.path.join(ROOT, "out/store/personalities/windows/disk.qcow2"))
+WINDOWS_TIMEOUT = float(os.environ.get("CYMIRA_WINDOWS_TIMEOUT", 1200))
+WINDOWS_CHECKS = [
+    ("cat /run/cymira/routes/cmd", r"^windows$", "windows routes published before boot (ROUTES)"),
+    ("cat /run/cymira/personalities/windows/state", r"^(ondemand|booting|up)$", "windows registered on demand"),
+    # First use boots it: allow for a full Windows boot (minutes under TCG).
+    ("cmd /c echo hello-windows", r"hello-windows", "first route use boots windows", WINDOWS_TIMEOUT),
+    ("cat /run/cymira/personalities/windows/state", r"^up$", "windows up after first use"),
+    ("cmd /c exit 3; echo rc=$?", r"rc=3", "exit status from windows"),
+    ("cmd /c hostname", r"(?i)^cymira\s*$", "windows hostname unified"),
+    ("printf 'abc\\n' | cmd /c findstr b", r"abc", "stdin into windows"),
+]
 
 
 def main():
@@ -112,7 +127,9 @@ def main():
             for cmd in args:
                 print(f"$ {cmd}\n{c.run(cmd, timeout=300)}")
         else:
-            failed += run_checks(c, CHECKS)
+            if not WINDOWS_BUILT:
+                print("[SKIP] windows personality not built (make windows)")
+            failed += run_checks(c, CHECKS + (WINDOWS_CHECKS if WINDOWS_BUILT else []))
             if c.run("cat /run/cymira/personalities/freebsd/type 2>/dev/null") == "bsd-vm":
                 t1 = time.time()
                 st = c.run("i=0; while [ \"$(cat /run/cymira/personalities/freebsd/state)\" != up ] && [ $i -lt 900 ]; do sleep 2; i=$((i+2)); done; cat /run/cymira/personalities/freebsd/state", timeout=960)
