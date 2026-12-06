@@ -10,6 +10,10 @@ RUN apk add --no-cache \
         curl ca-certificates socat \
         qemu-system-x86_64 qemu-system-aarch64 qemu-img \
         apk-tools kmod busybox-static zstd xorriso
+# mingw-w64 cross-compiles the Windows guest agent (src/cym/cym_win.c).
+# Alpine only packages it for x86_64, which is also the only Windows guest
+# arch supported so far (docs/WINDOWS.md).
+RUN if [ "$(uname -m)" = x86_64 ]; then apk add --no-cache mingw-w64-gcc; fi
 
 WORKDIR /src
 COPY . /src
