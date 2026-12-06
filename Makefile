@@ -2,7 +2,7 @@
 #   make docker-build   build everything inside the multi-arch container (host)
 #   make run            boot the nucleus under QEMU (host or container)
 #   make all            build everything (inside the container)
-IMAGE   ?= cymira-os
+IMAGE   ?= cymira-os$(if $(PLATFORM),-$(subst /,-,$(PLATFORM)))
 PLATFORM?=
 OUT     ?= $(CURDIR)/out
 
@@ -18,6 +18,7 @@ guest-boot: kernel
 	scripts/build-guest-boot.sh
 personalities: cym kernel
 	personalities/alpine/build.sh
+	personalities/freebsd/build.sh
 nucleus: cym kernel
 	scripts/build-nucleus.sh
 store: guest-boot personalities

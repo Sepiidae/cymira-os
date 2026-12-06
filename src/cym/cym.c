@@ -5,7 +5,8 @@
  *
  *   cym agent [-v PORT] [-t PORT]     run inside a guest personality; executes
  *                                     requests arriving over vsock and/or TCP.
- *   cym portd [-v PORT] [-u PATH]     run in the nucleus; the port broker. Clients
+ *   cym portd [-v PORT] [-u PATH] [-t PORT]
+ *                                     run in the nucleus; the port broker. Clients
  *                                     anywhere (nucleus or guests) connect here and
  *                                     name a personality; portd relays the session.
  *   cym exec NAME [--] CMD [ARGS...]  run CMD inside personality NAME, relaying
@@ -268,31 +269,31 @@ static void on_fwd(int s) { got_sig = s; }
 static const char *fwd_env[] = {"TERM", "LANG", "LC_ALL", "USER", "LOGNAME", "HOME",
                                 "COLORTERM", "CYMIRA_SESSION", NULL};
 
-static const char *portd_addr(void) {
-	static char buf[600];
+/* Connect to the port broker. Order: $CYMIRA_PORTD, the nucleus-local unix
+ * socket, vsock to the nucleus (CID 2), then TCP to the slirp gateway (guests
+ * without vsock, e.g. FreeBSD). Inside a guest the unix socket is visible over
+ * 9p but not connectable, hence the chain. */
+static int connect_portd(const char **used) {
+	static char cand[4][600];
 	const char *e = getenv("CYMIRA_PORTD");
-	if (e && *e) return e;
-	snprintf(buf, sizeof buf, "%s/portd.sock", run_dir());
-	if (access(buf, F_OK) == 0) {
-		memmove(buf + 5, buf, strlen(buf) + 1);
-		memcpy(buf, "unix:", 5);
-		return buf;
+	int n = 0;
+	if (e && *e) snprintf(cand[n++], sizeof cand[0], "%s", e);
+	else {
+		snprintf(cand[n++], sizeof cand[0], "unix:%s/portd.sock", run_dir());
+		snprintf(cand[n++], sizeof cand[0], "vsock:2:%d", CYM_PORTD_PORT);
+		snprintf(cand[n++], sizeof cand[0], "tcp:10.0.2.2:%d", CYM_PORTD_PORT);
 	}
-	snprintf(buf, sizeof buf, "vsock:2:%d", CYM_PORTD_PORT);
-	return buf;
+	for (int i = 0; i < n; i++) {
+		*used = cand[i];
+		int fd = connect_addr(cand[i]);
+		if (fd >= 0) return fd;
+	}
+	return -1;
 }
 
 static int client_exec(const char *personality, int argc, char **argv) {
-	const char *pa = portd_addr();
-	int fd = connect_addr(pa);
-	if (fd < 0 && !strncmp(pa, "unix:", 5) && !getenv("CYMIRA_PORTD")) {
-		/* Inside a guest the registry is shared over 9p, so the nucleus's
-		 * unix socket is visible but not connectable: use vsock instead. */
-		static char vs[32];
-		snprintf(vs, sizeof vs, "vsock:2:%d", CYM_PORTD_PORT);
-		pa = vs;
-		fd = connect_addr(pa);
-	}
+	const char *pa = "";
+	int fd = connect_portd(&pa);
 	if (fd < 0) die("cannot reach port broker at %s: %s", pa, strerror(errno));
 	if (write_all(fd, CYM_ROUTE_MAGIC, 4) < 0 || send_str(fd, personality) < 0)
 		die("send failed");
@@ -538,7 +539,7 @@ static int listen_vsock(unsigned port) {
 #endif
 }
 
-static int listen_tcp(unsigned port) {
+static int listen_tcp_on(unsigned port, uint32_t inaddr) {
 	int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	if (fd < 0) return -1;
 	int one = 1;
@@ -546,13 +547,15 @@ static int listen_tcp(unsigned port) {
 	struct sockaddr_in sa = {0};
 	sa.sin_family = AF_INET;
 	sa.sin_port = htons((uint16_t)port);
-	sa.sin_addr.s_addr = htonl(INADDR_ANY);
+	sa.sin_addr.s_addr = htonl(inaddr);
 	if (bind(fd, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(fd, 64) < 0) {
 		close(fd);
 		return -1;
 	}
 	return fd;
 }
+
+static int listen_tcp(unsigned port) { return listen_tcp_on(port, INADDR_ANY); }
 
 __attribute__((noreturn)) static int agent_main(int argc, char **argv) {
 	unsigned vport = CYM_DEFAULT_PORT, tport = 0;
@@ -663,24 +666,30 @@ static int listen_unix(const char *path) {
 static int listen_vsock(unsigned port);
 
 __attribute__((noreturn)) static int portd_main(int argc, char **argv) {
-	unsigned vport = CYM_PORTD_PORT;
+	unsigned vport = CYM_PORTD_PORT, tport = 0;
 	char upath[512];
 	snprintf(upath, sizeof upath, "%s/portd.sock", run_dir());
 	int opt;
-	while ((opt = getopt(argc, argv, "v:u:")) != -1) {
+	while ((opt = getopt(argc, argv, "v:u:t:")) != -1) {
 		if (opt == 'v') vport = (unsigned)atoi(optarg);
 		else if (opt == 'u') snprintf(upath, sizeof upath, "%s", optarg);
-		else die("usage: cym portd [-v VSOCK_PORT|0] [-u UNIX_PATH]");
+		else if (opt == 't') tport = (unsigned)atoi(optarg);
+		else die("usage: cym portd [-v VSOCK_PORT|0] [-u UNIX_PATH] [-t LOOPBACK_TCP_PORT]");
 	}
-	int lfd[2], n = 0;
+	int lfd[3], n = 0;
 	if ((lfd[n] = listen_unix(upath)) >= 0) n++;
 	else fprintf(stderr, "cym portd: unix:%s unavailable: %s\n", upath, strerror(errno));
 	if (vport) {
 		if ((lfd[n] = listen_vsock(vport)) >= 0) n++;
 		else fprintf(stderr, "cym portd: vsock:%u unavailable: %s\n", vport, strerror(errno));
 	}
+	/* Loopback only: reached by non-vsock guests through QEMU slirp (10.0.2.2). */
+	if (tport) {
+		if ((lfd[n] = listen_tcp_on(tport, INADDR_LOOPBACK)) >= 0) n++;
+		else fprintf(stderr, "cym portd: tcp:%u unavailable: %s\n", tport, strerror(errno));
+	}
 	if (!n) die("portd: no listeners");
-	fprintf(stderr, "cym portd: ready (unix:%s vsock:%u)\n", upath, vport);
+	fprintf(stderr, "cym portd: ready (unix:%s vsock:%u tcp:127.0.0.1:%u)\n", upath, vport, tport);
 
 	struct sigaction sa = {0};
 	sa.sa_handler = SIG_IGN;
@@ -688,8 +697,9 @@ __attribute__((noreturn)) static int portd_main(int argc, char **argv) {
 	sigaction(SIGCHLD, &sa, NULL);
 	signal(SIGPIPE, SIG_IGN);
 	for (;;) {
-		struct pollfd p[2] = {{lfd[0], POLLIN, 0}, {n > 1 ? lfd[1] : -1, POLLIN, 0}};
-		if (poll(p, 2, -1) < 0) continue;
+		struct pollfd p[3];
+		for (int i = 0; i < n; i++) p[i] = (struct pollfd){lfd[i], POLLIN, 0};
+		if (poll(p, (nfds_t)n, -1) < 0) continue;
 		for (int i = 0; i < n; i++) {
 			if (!(p[i].revents & POLLIN)) continue;
 			int c = accept4(lfd[i], NULL, NULL, SOCK_CLOEXEC);
@@ -726,7 +736,7 @@ static int cmd_ls(void) {
 
 static void usage(void) {
 	fputs("usage: cym agent [-v PORT] [-t PORT]\n"
-	      "       cym portd [-v PORT] [-u PATH]\n"
+	      "       cym portd [-v PORT] [-u PATH] [-t PORT]\n"
 	      "       cym exec PERSONALITY [--] CMD [ARGS...]\n"
 	      "       cym which CMD\n"
 	      "       cym ls\n",

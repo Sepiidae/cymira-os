@@ -11,7 +11,7 @@ echo tcp:127.0.0.1:15555 > $CYMIRA_RUN/personalities/demo/addr
 echo up > $CYMIRA_RUN/personalities/demo/state
 echo demo > $CYMIRA_RUN/routes/uname
 $CYM agent -v 0 -t 15555 2>/dev/null & A=$!
-$CYM portd -v 0 2>/dev/null & P=$!
+$CYM portd -v 0 -t 15554 2>/dev/null & P=$!
 trap 'kill $A $P 2>/dev/null; rm -rf $T' EXIT
 sleep 1
 fail=0
@@ -30,4 +30,5 @@ $CYM exec nope true 2>/dev/null; check "unknown personality" 127 $?
 $CYM exec demo sh -c 'kill -TERM $$'; check "signal exit" 143 $?
 head -c 3000000 /dev/urandom > $T/big
 $CYM exec demo cat < $T/big | cmp -s - $T/big; check "3MB round trip" 0 $?
+check "portd over tcp" "viatcp" "$(CYMIRA_PORTD=tcp:127.0.0.1:15554 $CYM exec demo echo viatcp)"
 exit $fail

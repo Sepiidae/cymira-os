@@ -33,23 +33,59 @@ publish_routes() { # NAME PRIORITY
   log "$name: published $(grep -lx "$name" $RUN/routes/* 2>/dev/null | wc -l) commands"
 }
 
+# qemu_args DIR : print the QEMU command line for the personality in $DIR.
+# Common devices: shared home + registry over virtio-9p, rng, serial log, monitor.
+qemu_args() {
+  dir=$1
+  netdev="user,id=n0"
+  [ "$AGENT" = tcp ] && netdev="$netdev,hostfwd=tcp:127.0.0.1:$((6000 + CID))-:5555"
+  echo "-name $NAME -nodefaults -M $MACHINE -accel $ACCEL -cpu $CPU -m $MEM -smp $CPUS"
+  echo "-display none -no-reboot"
+  echo "-netdev $netdev -device virtio-net-pci,netdev=n0"
+  echo "-fsdev local,id=home,path=$STORE/home,security_model=passthrough"
+  echo "-device virtio-9p-pci,fsdev=home,mount_tag=cymhome"
+  echo "-fsdev local,id=run,path=$RUN,security_model=passthrough,readonly=on"
+  echo "-device virtio-9p-pci,fsdev=run,mount_tag=cymrun"
+  echo "-device virtio-rng-pci"
+  echo "-serial file:$P/console.log -monitor unix:$P/monitor.sock,server,nowait"
+  echo "-drive file=$dir/$DISK,if=virtio,format=$DISK_FORMAT,cache=writeback"
+  [ "$AGENT" = vsock ] && echo "-device vhost-vsock-pci,guest-cid=$CID"
+  case "$TYPE" in
+    linux-vm)
+      echo "-kernel $STORE/kernel/vmlinuz -initrd $STORE/kernel/guest-boot.cpio.gz"
+      ;;
+    bsd-vm)
+      [ "$ARCH" = aarch64 ] && echo "-bios /usr/share/qemu/edk2-aarch64-code.fd"
+      [ -n "$SEED" ] && [ -f "$dir/$SEED" ] && echo "-drive file=$dir/$SEED,if=virtio,format=raw,readonly=on"
+      ;;
+  esac
+  echo "$EXTRA_ARGS"
+}
+
 supervise() { # DIR
   dir=$1
-  NAME= TYPE=linux-vm DISK=rootfs.img MEM=512 CPUS=1 CID= PRIORITY=50 EXTRA_ARGS=
+  NAME= TYPE=linux-vm DISK=rootfs.img DISK_FORMAT=raw SEED= MEM=512 CPUS=1 CID= AGENT=vsock
+  PRIORITY=50 EXTRA_ARGS=
   . "$dir/personality.conf"
   P=$RUN/personalities/$NAME
   mkdir -p "$P"
-  echo "vsock:$CID:5555" > "$P/addr"
+  case "$AGENT" in
+    vsock) echo "vsock:$CID:5555" > "$P/addr" ;;
+    tcp)   echo "tcp:127.0.0.1:$((6000 + CID))" > "$P/addr" ;;
+  esac
   echo "$PRIORITY" > "$P/priority"
   echo "$TYPE" > "$P/type"
+  case "$TYPE" in linux-vm|bsd-vm) ;; *)
+    log "$NAME: unsupported type $TYPE"; echo unsupported > "$P/state"; return ;;
+  esac
   while :; do
     echo booting > "$P/state"
-    log "$NAME: booting ($TYPE, $ACCEL, ${MEM}M)"
+    log "$NAME: booting ($TYPE, $ACCEL, ${MEM}M, agent=$AGENT)"
     (
       # readiness probe: the agent answers once the personality is up
       i=0
-      while [ $i -lt 600 ]; do
-        if CYM_NOPTY=1 cym exec "$NAME" true 2>/dev/null; then
+      while [ $i -lt 1800 ]; do
+        if CYM_NOPTY=1 cym exec "$NAME" true </dev/null 2>/dev/null; then
           echo up > "$P/state"; log "$NAME: up after ${i}s"
           publish_routes "$NAME" "$PRIORITY"
           exit 0
@@ -58,28 +94,17 @@ supervise() { # DIR
       done
       log "$NAME: agent never answered"
     ) &
-    case "$TYPE" in
-      linux-vm)
-        $QEMU -name "$NAME" -nodefaults -M $MACHINE -accel $ACCEL -cpu $CPU \
-          -m "$MEM" -smp "$CPUS" -display none -no-reboot \
-          -kernel "$STORE/kernel/vmlinuz" -initrd "$STORE/kernel/guest-boot.cpio.gz" \
-          -append "console=$CONSOLE quiet cymira.root=/dev/vda" \
-          -drive file="$dir/$DISK",if=virtio,format=raw,cache=writeback \
-          -device vhost-vsock-pci,guest-cid=$CID \
-          -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
-          -fsdev local,id=home,path="$STORE/home",security_model=passthrough \
-          -device virtio-9p-pci,fsdev=home,mount_tag=cymhome \
-          -fsdev local,id=run,path=$RUN,security_model=passthrough,readonly=on \
-          -device virtio-9p-pci,fsdev=run,mount_tag=cymrun \
-          -device virtio-rng-pci \
-          -serial file:"$P/console.log" \
-          -monitor unix:"$P/monitor.sock",server,nowait \
-          $EXTRA_ARGS > "$P/qemu.log" 2>&1
-        ;;
-      *) log "$NAME: unsupported type $TYPE"; echo unsupported > "$P/state"; return ;;
-    esac
+    probe=$!
+    if [ "$TYPE" = linux-vm ]; then
+      $QEMU $(qemu_args "$dir") -append "console=$CONSOLE quiet cymira.root=/dev/vda" \
+        > "$P/qemu.log" 2>&1
+    else
+      $QEMU $(qemu_args "$dir") > "$P/qemu.log" 2>&1
+    fi
+    rc=$?
+    kill $probe 2>/dev/null
     echo stopped > "$P/state"
-    log "$NAME: stopped (rc=$?), restarting in 5s"
+    log "$NAME: stopped (rc=$rc), restarting in 5s"
     sleep 5
   done
 }

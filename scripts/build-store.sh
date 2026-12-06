@@ -9,5 +9,5 @@ cp "$OUT/kernel/vmlinuz" "$OUT/kernel/guest-boot.cpio.gz" "$S/kernel/"
 Welcome to Cymira OS. This home directory is the same in every personality.
 TXT
 rm -f "$OUT/store.img"
-mkfs.ext4 -q -F -L cymira-store -d "$S" "$OUT/store.img" "${STORE_SIZE:-8G}"
+mkfs.ext4 -q -F -L cymira-store -d "$S" "$OUT/store.img" "${STORE_SIZE:-24G}"
 log "store.img ready ($(du -h "$OUT/store.img" | cut -f1) used)"

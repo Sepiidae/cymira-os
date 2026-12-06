@@ -12,7 +12,7 @@ cp -a "$ROOT/nucleus/rootfs/." "$R/"
 ln -sf /sbin/init "$R/init"
 # The nucleus never needs these; keep it small.
 rm -rf "$R/etc/apk" "$R/lib/apk" "$R/var/cache/apk" "$R/usr/share/man" "$R/usr/share/doc"
-find "$R/usr/share/qemu" -maxdepth 1 \( -name '*.img' -o -name 'edk2-*' -o -name 'openbios*' \
+find "$R/usr/share/qemu" -maxdepth 1 \( -name '*.img' -o \( -name 'edk2-*' ! -name 'edk2-aarch64-code.fd' \) -o -name 'openbios*' \
   -o -name 'skiboot*' -o -name 'u-boot*' -o -name 'opensbi*' -o -name 'slof*' \
   -o -name 'palcode*' -o -name 'hppa*' -o -name 's390*' -o -name 'qemu_vga.ndrv' \) \
   -exec rm -rf {} + 2>/dev/null || true
