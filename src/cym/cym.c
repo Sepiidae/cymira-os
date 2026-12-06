@@ -570,15 +570,62 @@ static int listen_tcp_on(unsigned port, uint32_t inaddr) {
 static int listen_tcp(unsigned port) { return listen_tcp_on(port, INADDR_ANY); }
 static int listen_unix(const char *path);
 
+/* Agents run commands as root, so only the nucleus may talk to them:
+ *   vsock: peer CID must be the host (2)
+ *   tcp:   peer must be an allowed address, by default 10.0.2.2, the QEMU
+ *          slirp host alias that hostfwd connections arrive from (guest users
+ *          can't originate from it)
+ *   unix:  peer must be root (the nucleus's own agent, reached via portd) */
+static struct in_addr agent_allow[8];
+static int agent_nallow;
+
+static int peer_is_root(int fd) {
+#if defined(SO_PEERCRED)
+	struct ucred uc;
+	socklen_t l = sizeof uc;
+	return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &uc, &l) == 0 && uc.uid == 0;
+#else
+	uid_t u;
+	gid_t g;
+	return getpeereid(fd, &u, &g) == 0 && u == 0;
+#endif
+}
+
+static int agent_peer_ok(int fd) {
+	struct sockaddr_storage ss;
+	socklen_t l = sizeof ss;
+	if (getpeername(fd, (struct sockaddr *)&ss, &l) < 0) return 0;
+	switch (ss.ss_family) {
+#ifdef AF_VSOCK
+	case AF_VSOCK:
+		return ((struct sockaddr_vm *)&ss)->svm_cid == VMADDR_CID_HOST;
+#endif
+	case AF_INET:
+		for (int i = 0; i < agent_nallow; i++)
+			if (((struct sockaddr_in *)&ss)->sin_addr.s_addr == agent_allow[i].s_addr) return 1;
+		return 0;
+	case AF_UNIX:
+		return peer_is_root(fd);
+	default:
+		return 0;
+	}
+}
+
 __attribute__((noreturn)) static int agent_main(int argc, char **argv) {
 	unsigned vport = CYM_DEFAULT_PORT, tport = 0;
 	const char *upath = NULL;
 	int opt;
-	while ((opt = getopt(argc, argv, "v:t:u:")) != -1) {
+	while ((opt = getopt(argc, argv, "v:t:u:a:")) != -1) {
 		if (opt == 'v') vport = (unsigned)atoi(optarg);
 		else if (opt == 't') tport = (unsigned)atoi(optarg);
 		else if (opt == 'u') upath = optarg;
-		else die("usage: cym agent [-v VSOCK_PORT|0] [-t TCP_PORT] [-u UNIX_PATH]");
+		else if (opt == 'a' && agent_nallow < 8 && inet_pton(AF_INET, optarg, &agent_allow[agent_nallow]) == 1)
+			agent_nallow++;
+		else die("usage: cym agent [-v VSOCK_PORT|0] [-t TCP_PORT] [-u UNIX_PATH] [-a ALLOWED_TCP_PEER]...");
+	}
+	if (agent_nallow == 0) {
+		inet_pton(AF_INET, "10.0.2.2", &agent_allow[0]);
+		agent_nallow = 1;
 	}
 	int lfd[3] = {-1, -1, -1}, n = 0;
 	if (vport) {
@@ -616,6 +663,10 @@ __attribute__((noreturn)) static int agent_main(int argc, char **argv) {
 			if (!(p[i].revents & POLLIN)) continue;
 			int c = accept4(lfd[i], NULL, NULL, SOCK_CLOEXEC);
 			if (c < 0) continue;
+			if (!agent_peer_ok(c)) {
+				close(c);
+				continue;
+			}
 			pid_t pid = fork();
 			if (pid == 0) {
 				for (int j = 0; j < n; j++) close(lfd[j]);

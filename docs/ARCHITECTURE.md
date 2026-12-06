@@ -75,6 +75,20 @@ by QEMU slirp to guest port 5555.
 | `cymira.accel=tcg\|kvm` | Force the personalities' accelerator. `run.sh` passes `tcg` when the nucleus itself is emulated, because x86 TCG emulates SVM, so `/dev/kvm` appears but nested KVM crashes. |
 | `cymira.wait=N` | Seconds the console waits for the primary personality before it falls back to a nucleus shell (default 900). The fallback prints the tails of `cymd.log`, `qemu.log` and `console.log`. |
 
+### Agent authentication
+
+Agents execute requests as root, so they serve **only the nucleus**, checked
+on every accepted connection with no shared secrets:
+
+| Transport | Accepted peer | Why it can't be forged from inside the guest |
+|---|---|---|
+| vsock | CID 2 (the host) | the guest kernel sets the source CID |
+| TCP | `10.0.2.2` (allow-list via `-a`) | QEMU's slirp host alias; hostforwarded connections arrive from it, and guest users can't originate from it |
+| unix (nucleus agent) | uid 0 (`SO_PEERCRED` / `getpeereid`) | kernel-verified credentials |
+
+Guest users still reach other personalities, but only through portd, which
+is where per-user identity and policy belong (#6, #10).
+
 ### Transport fallback
 
 Linux agents listen on vsock 5555 **and** TCP 5555. If the nucleus kernel has

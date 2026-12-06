@@ -10,7 +10,7 @@ mkdir -p $CYMIRA_RUN/personalities/demo $CYMIRA_RUN/routes
 echo tcp:127.0.0.1:15555 > $CYMIRA_RUN/personalities/demo/addr
 echo up > $CYMIRA_RUN/personalities/demo/state
 echo demo > $CYMIRA_RUN/routes/uname
-$CYM agent -v 0 -t 15555 2>/dev/null & A=$!
+$CYM agent -v 0 -t 15555 -a 127.0.0.1 2>/dev/null & A=$!
 $CYM portd -v 0 -t 15554 2>/dev/null & P=$!
 trap 'kill $A $P 2>/dev/null; rm -rf $T' EXIT
 sleep 1
@@ -31,6 +31,13 @@ $CYM exec demo sh -c 'kill -TERM $$'; check "signal exit" 143 $?
 head -c 3000000 /dev/urandom > $T/big
 $CYM exec demo cat < $T/big | cmp -s - $T/big; check "3MB round trip" 0 $?
 check "portd over tcp" "viatcp" "$(CYMIRA_PORTD=tcp:127.0.0.1:15554 $CYM exec demo echo viatcp)"
+# Security: an agent only serves the nucleus. With the default allow-list
+# (10.0.2.2, the QEMU host alias), a local peer must be refused.
+$CYM agent -v 0 -t 15557 2>/dev/null & L=$!
+sleep 0.5
+out=$(CYMIRA_DIRECT=tcp:127.0.0.1:15557 $CYM exec any echo ran 2>/dev/null); rc=$?
+check "agent refuses non-nucleus peer" "refused" "$([ "$rc" -ne 0 ] && [ -z "$out" ] && echo refused)"
+kill $L 2>/dev/null
 check "direct to agent" "direct" "$(CYMIRA_DIRECT=tcp:127.0.0.1:15555 $CYM exec any echo direct)"
 # On-demand: portd wakes the supervisor through the FIFO and holds the client
 # until state is "up" (a stand-in for cymd does the boot here).

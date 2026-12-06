@@ -102,10 +102,12 @@ CHECKS = [
     ("hostname", r"^cymira$", "unified machine identity"),
     ("cat /run/cymira/personalities/alpine/state", r"^up$", "registry visible from personality"),
     ("pwd", r"^/home/root$", "shared home"),
-    ("cym ls", r"alpine\s+up\s+vsock:3:5555", "cym lists personalities"),
+    ("cym ls", r"alpine\s+up\s+(vsock:3:5555|tcp:127\.0\.0\.1:6003)", "cym lists personalities"),
     ("cym exec alpine sh -c 'echo via-portd; exit 3'; echo rc=$?", r"via-portd\s+rc=3", "guest->nucleus->guest round trip through portd"),
     ("ls /run/cymira/routes | wc -l", r"^[1-9]\d*$", "routes published"),
     ("echo shared > /home/root/.cymira-test && cat /home/root/.cymira-test", r"^shared$", "home is writable"),
+    ("CYMIRA_DIRECT=tcp:127.0.0.1:5555 cym exec x id -u 2>/dev/null; echo rc=$?", r"^rc=[1-9]",
+     "agent refuses local (non-nucleus) peers"),
 ]
 
 # Run only if the FreeBSD personality is in the store. First boot provisions
@@ -119,6 +121,8 @@ FREEBSD_CHECKS = [
     ("cym exec freebsd hostname", r"^cymira$", "freebsd: unified machine identity"),
     ("cym exec freebsd sh -c 'apk --version'", r"^apk-tools", "freebsd: reverse route FreeBSD->Alpine via portd"),
     ("cym exec freebsd sh -c 'exit 42'; echo rc=$?", r"rc=42", "freebsd: exit status"),
+    ("cym exec freebsd sh -c 'CYMIRA_DIRECT=tcp:127.0.0.1:5555 cym exec x id -u 2>/dev/null; echo rc=$?'", r"^rc=[1-9]",
+     "freebsd: agent refuses local (non-nucleus) peers"),
 ]
 
 UBUNTU_CHECKS = [
@@ -186,11 +190,13 @@ def main():
             if not WINDOWS_BUILT:
                 print("[SKIP] windows personality not built (make windows)")
             failed += run_checks(c, CHECKS + (WINDOWS_CHECKS if WINDOWS_BUILT else []))
+            up = set()
             if c.run("cat /run/cymira/personalities/freebsd/type 2>/dev/null") == "bsd-vm":
                 t1 = time.time()
                 st = c.run("i=0; while [ \"$(cat /run/cymira/personalities/freebsd/state)\" != up ] && [ $i -lt 900 ]; do sleep 2; i=$((i+2)); done; cat /run/cymira/personalities/freebsd/state", timeout=960)
                 if st.strip().endswith("up"):
                     print(f"freebsd up after {time.time() - t1:.0f}s more")
+                    up.add("freebsd")
                     failed += run_checks(c, FREEBSD_CHECKS)
                 else:
                     print(f"[FAIL] freebsd never came up: {st!r}")
@@ -199,13 +205,14 @@ def main():
                 print("[SKIP] freebsd personality not built")
             if c.run("cat /run/cymira/personalities/ubuntu/type 2>/dev/null") == "container":
                 if wait_up(c, "ubuntu"):
+                    up.add("ubuntu")
                     failed += run_checks(c, UBUNTU_CHECKS)
                 else:
                     print("[FAIL] ubuntu never came up")
                     failed += 1
             else:
                 print("[SKIP] ubuntu personality not built")
-            if c.run("cat /run/cymira/personalities/ubuntu/state /run/cymira/personalities/freebsd/state 2>/dev/null | tr -d '\\n'") == "upup":
+            if up == {"freebsd", "ubuntu"}:
                 failed += run_checks(c, MERGED_CHECKS)
     except (TimeoutError, EOFError) as e:
         print(f"[FAIL] {e}")
