@@ -73,6 +73,20 @@ CHECKS = [
     ("echo shared > /home/root/.cymira-test && cat /home/root/.cymira-test", r"^shared$", "home is writable"),
 ]
 
+# Windows is opt-in (make windows); these run only when it was built.
+WINDOWS_BUILT = os.path.isfile(os.path.join(ROOT, "out/store/personalities/windows/disk.qcow2"))
+WINDOWS_TIMEOUT = float(os.environ.get("CYMIRA_WINDOWS_TIMEOUT", 1200))
+WINDOWS_CHECKS = [
+    ("cat /run/cymira/routes/cmd", r"^windows$", "windows routes published before boot (ROUTES)"),
+    ("cat /run/cymira/personalities/windows/state", r"^(ondemand|booting|up)$", "windows registered on demand"),
+    # First use boots it: allow for a full Windows boot (minutes under TCG).
+    ("cmd /c echo hello-windows", r"hello-windows", "first route use boots windows", WINDOWS_TIMEOUT),
+    ("cat /run/cymira/personalities/windows/state", r"^up$", "windows up after first use"),
+    ("cmd /c exit 3; echo rc=$?", r"rc=3", "exit status from windows"),
+    ("cmd /c hostname", r"(?i)^cymira\s*$", "windows hostname unified"),
+    ("printf 'abc\\n' | cmd /c findstr b", r"abc", "stdin into windows"),
+]
+
 
 def main():
     args = [a for a in sys.argv[1:] if a != "--keep"]
@@ -87,8 +101,11 @@ def main():
             for cmd in args:
                 print(f"$ {cmd}\n{c.run(cmd, timeout=300)}")
         else:
-            for cmd, rx, desc in CHECKS:
-                out = c.run(cmd)
+            checks = CHECKS + (WINDOWS_CHECKS if WINDOWS_BUILT else [])
+            if not WINDOWS_BUILT:
+                print("[SKIP] windows personality not built (make windows)")
+            for cmd, rx, desc, *timeout in checks:
+                out = c.run(cmd, timeout=timeout[0] if timeout else 60)
                 ok = re.search(rx, out, re.M) is not None
                 failed += not ok
                 print(f"[{'PASS' if ok else 'FAIL'}] {desc}")
