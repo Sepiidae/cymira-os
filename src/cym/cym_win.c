@@ -426,14 +426,14 @@ static BOOL WINAPI ignore_ctrl(DWORD ev) { (void)ev; return TRUE; }
 /* Deliver Ctrl-C / Ctrl-Break to a pipe-mode child: attach to its console
  * (it was created with CREATE_NO_WINDOW, so it has its own), raise the event
  * for everything on that console, detach. The agent ignores the event itself
- * through a handler (a handler, unlike SetConsoleCtrlHandler(NULL, TRUE), is
- * not inherited by children). */
+ * through a handler registered once in main (a handler, unlike
+ * SetConsoleCtrlHandler(NULL, TRUE), is not inherited by children). */
 static void console_ctrl(session *s, DWORD ev) {
 	EnterCriticalSection(&console_lock);
 	int had_console = GetConsoleWindow() != NULL;
 	FreeConsole();
 	if (AttachConsole(s->pid)) {
-		SetConsoleCtrlHandler(ignore_ctrl, TRUE);
+		/* ignore_ctrl (registered in main) keeps the agent itself alive. */
 		if (!GenerateConsoleCtrlEvent(ev, 0)) logf_("GenerateConsoleCtrlEvent: %lu", GetLastError());
 		FreeConsole();
 	} else {
