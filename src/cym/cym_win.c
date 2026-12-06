@@ -704,6 +704,13 @@ done:
 static SOCKET listener = INVALID_SOCKET;
 static unsigned listen_port = CYM_DEFAULT_PORT;
 
+/* The agent runs as LocalSystem, so it serves only the nucleus: the peer must
+ * be an allowed address, by default 10.0.2.2 (QEMU slirp's host alias, which
+ * hostforwarded connections arrive from and local users can't originate
+ * from). Same rule as the POSIX agent in cym.c. */
+static struct in_addr allow[8];
+static int nallow;
+
 static int agent_run(void) {
 	WSADATA wsa;
 	if (WSAStartup(MAKEWORD(2, 2), &wsa)) { logf_("WSAStartup failed"); return 1; }
@@ -725,9 +732,21 @@ static int agent_run(void) {
 	}
 	logf_("ready (tcp:%u, conpty %s)", listen_port, p_create_pc ? "yes" : "no");
 	for (;;) {
-		SOCKET c = accept(listener, NULL, NULL);
+		struct sockaddr_in peer;
+		int plen = sizeof peer;
+		SOCKET c = accept(listener, (struct sockaddr *)&peer, &plen);
 		if (c == INVALID_SOCKET) {
 			if (listener == INVALID_SOCKET) break; /* service stopping */
+			continue;
+		}
+		int ok = 0;
+		for (int i = 0; i < nallow; i++)
+			if (peer.sin_family == AF_INET && peer.sin_addr.s_addr == allow[i].s_addr) ok = 1;
+		if (!ok) {
+			char ip[32];
+			InetNtopA(AF_INET, &peer.sin_addr, ip, sizeof ip);
+			logf_("refused connection from %s (not the nucleus)", ip);
+			closesocket(c);
 			continue;
 		}
 		setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
@@ -790,10 +809,16 @@ int main(int argc, char **argv) {
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--service")) service = 1;
 		else if (!strcmp(argv[i], "-t") && i + 1 < argc) listen_port = (unsigned)atoi(argv[++i]);
+		else if (!strcmp(argv[i], "-a") && i + 1 < argc && nallow < 8 &&
+		         InetPtonA(AF_INET, argv[i + 1], &allow[nallow]) == 1) { nallow++; i++; }
 		else {
-			fputs("usage: cym-agent [--service] [-t TCP_PORT]\n", stderr);
+			fputs("usage: cym-agent [--service] [-t TCP_PORT] [-a ALLOWED_PEER]...\n", stderr);
 			return 2;
 		}
+	}
+	if (nallow == 0) {
+		InetPtonA(AF_INET, "10.0.2.2", &allow[0]);
+		nallow = 1;
 	}
 	load_conpty();
 	SetConsoleCtrlHandler(ignore_ctrl, TRUE);
