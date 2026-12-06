@@ -41,4 +41,6 @@ echo up > /run/cymira/personalities/nucleus/state
 echo nucleus > /run/cymira/personalities/nucleus/type
 echo 99 > /run/cymira/personalities/nucleus/priority
 mkdir -p /run/cymira/lib
-cp /usr/bin/cym /usr/share/cymira/cym.c /usr/share/cymira/container-host.sh /run/cymira/lib/
+cp /usr/bin/cym /usr/share/cymira/cym.c /usr/share/cymira/container-host.sh \
+  /usr/share/cymira/cym-ps.sh /run/cymira/lib/
+echo 0 > /run/cymira/personalities/nucleus/cid

@@ -790,7 +790,9 @@ static void usage(void) {
 	      "       cym portd [-v PORT] [-u PATH] [-t PORT]\n"
 	      "       cym exec PERSONALITY [--] CMD [ARGS...]\n"
 	      "       cym which CMD\n"
-	      "       cym ls\n",
+	      "       cym ls\n"
+	      "       cym ps [-a]                (every process on the machine)\n"
+	      "       cym kill [-SIG] GPID...\n",
 	      stderr);
 	exit(2);
 }
@@ -808,6 +810,19 @@ int main(int argc, char **argv) {
 	if (!strcmp(argv[1], "agent")) return agent_main(argc - 1, argv + 1);
 	if (!strcmp(argv[1], "portd")) return portd_main(argc - 1, argv + 1);
 	if (!strcmp(argv[1], "ls")) return cmd_ls();
+	if (!strcmp(argv[1], "ps") || !strcmp(argv[1], "kill")) {
+		/* Merged process view across personalities: a POSIX sh tool the
+		 * nucleus distributes, so it is identical in every personality. */
+		char path[512];
+		snprintf(path, sizeof path, "%s/lib/cym-ps.sh", run_dir());
+		char **nargv = calloc((size_t)argc + 2, sizeof *nargv);
+		if (!nargv) die("out of memory");
+		nargv[0] = "sh";
+		nargv[1] = path;
+		for (int i = 1; i < argc; i++) nargv[i + 1] = argv[i];
+		execvp("sh", nargv);
+		die("cannot run %s: %s", path, strerror(errno));
+	}
 	if (!strcmp(argv[1], "which")) {
 		char name[256];
 		if (argc != 3) usage();

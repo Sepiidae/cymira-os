@@ -130,6 +130,13 @@ UBUNTU_CHECKS = [
     ("cym exec ubuntu sh -c 'exit 5'; echo rc=$?", r"rc=5", "ubuntu: exit status"),
 ]
 
+# Need FreeBSD and Ubuntu up.
+MERGED_CHECKS = [
+    ("cym ps | awk 'NR>1{print int($1/1000000)}' | sort -u | tr '\\n' ' '", r"^3 4 6 ?$", "cym ps: one table across alpine, freebsd, ubuntu"),
+    ("cym exec freebsd sleep 600 </dev/null & sleep 3; g=$(cym ps | awk '$3==\"sleep\" && $4==\"600\" && int($1/1000000)==4 {print $1}'); cym kill $g; wait $!; echo rc=$?",
+     r"rc=143", "cym kill: terminate a FreeBSD process from Alpine by global PID"),
+]
+
 
 def wait_up(c, name, limit=900):
     st = c.run(f"i=0; while [ \"$(cat /run/cymira/personalities/{name}/state)\" != up ] && [ $i -lt {limit} ]; do sleep 2; i=$((i+2)); done; cat /run/cymira/personalities/{name}/state", timeout=limit + 60)
@@ -198,6 +205,8 @@ def main():
                     failed += 1
             else:
                 print("[SKIP] ubuntu personality not built")
+            if c.run("cat /run/cymira/personalities/ubuntu/state /run/cymira/personalities/freebsd/state 2>/dev/null | tr -d '\\n'") == "upup":
+                failed += run_checks(c, MERGED_CHECKS)
     except (TimeoutError, EOFError) as e:
         print(f"[FAIL] {e}")
         failed += 1

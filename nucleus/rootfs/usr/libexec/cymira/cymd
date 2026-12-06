@@ -189,6 +189,7 @@ supervise() { # DIR
   echo "$PRIORITY" > "$P/priority"
   echo "$TYPE" > "$P/type"
   echo "$SHUTDOWN" > "$P/shutdown"
+  echo "$CID" > "$P/cid"
   if [ "$TYPE" = container ]; then supervise_container "$dir"; return; fi
   # Some kernels (Alpine x86_64 linux-virt) lack vhost_vsock: fall back to
   # the TCP transport, which every agent also listens on.

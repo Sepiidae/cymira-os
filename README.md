@@ -82,6 +82,8 @@ always matches the container's architecture.
 cym ls                     # personalities and their state
 cym exec alpine uname -a   # run something in a specific personality
 cym which apk              # which personality provides a command
+cym ps                     # every process on the machine, machine-global PIDs
+cym kill 4000123           # signal a process wherever it runs
 ls /run/cymira/bin         # commands reachable from other personalities
 ```
 
