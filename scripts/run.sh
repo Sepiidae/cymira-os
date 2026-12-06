@@ -28,6 +28,9 @@ case "$ARCH" in
   x86_64)  MACHINE=q35; CONSOLE=ttyS0 ;;
 esac
 
+# Nested KVM inside an emulated (TCG) nucleus is unreliable: emulate there too.
+[ "$ACCEL" = tcg ] && CYMIRA_CMDLINE="cymira.accel=tcg ${CYMIRA_CMDLINE:-}"
+
 set -x
 exec "qemu-system-$ARCH" -M "$MACHINE" -accel "$ACCEL" -cpu "$CPU" -m "$MEM" -smp "$SMP" \
   -kernel "$OUT/kernel/vmlinuz" -initrd "$OUT/nucleus.cpio.gz" \

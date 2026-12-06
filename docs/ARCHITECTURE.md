@@ -68,6 +68,20 @@ by QEMU slirp to guest port 5555.
   boot. When the VM powers off, `cymd` goes back to `ondemand`. The wire
   protocol is unchanged. (Suspend-when-idle is not implemented yet.)
 
+### Nucleus kernel command-line options
+
+| Option | Effect |
+|---|---|
+| `cymira.accel=tcg\|kvm` | Force the personalities' accelerator. `run.sh` passes `tcg` when the nucleus itself is emulated, because x86 TCG emulates SVM, so `/dev/kvm` appears but nested KVM crashes. |
+| `cymira.wait=N` | Seconds the console waits for the primary personality before it falls back to a nucleus shell (default 900). The fallback prints the tails of `cymd.log`, `qemu.log` and `console.log`. |
+
+### Transport fallback
+
+Linux agents listen on vsock 5555 **and** TCP 5555. If the nucleus kernel has
+no `vhost_vsock` (Alpine's x86_64 `linux-virt` doesn't ship it), `cymd`
+switches that personality to the TCP transport through a hostfwd, as it does
+for FreeBSD.
+
 ## The store (`store.img`, ext4)
 
 ```

@@ -13,6 +13,11 @@ RUN=/run/cymira
 ARCH=$(uname -m)
 
 if [ -e /dev/kvm ]; then ACCEL=kvm; CPU=host; else ACCEL=tcg; CPU=max; fi
+# cymira.accel=tcg forces emulation, e.g. when the nucleus itself runs under
+# TCG: x86 TCG emulates SVM, so /dev/kvm appears but nested KVM crashes.
+for arg in $(cat /proc/cmdline); do
+  case "$arg" in cymira.accel=tcg) ACCEL=tcg; CPU=max ;; cymira.accel=kvm) ACCEL=kvm; CPU=host ;; esac
+done
 case "$ARCH" in
   aarch64) QEMU=qemu-system-aarch64; MACHINE=virt; CONSOLE=ttyAMA0 ;;
   x86_64)  QEMU=qemu-system-x86_64;  MACHINE=q35;  CONSOLE=ttyS0 ;;
@@ -113,6 +118,12 @@ supervise() { # DIR
   P=$RUN/personalities/$NAME
   mkdir -p "$P"
   rm -f "$P/ondemand" "$P/wake"
+  # Some kernels (Alpine x86_64 linux-virt) lack vhost_vsock: fall back to
+  # the TCP transport, which every agent also listens on.
+  if [ "$AGENT" = vsock ] && [ ! -e /dev/vhost-vsock ]; then
+    log "$NAME: no /dev/vhost-vsock in nucleus, using tcp transport"
+    AGENT=tcp
+  fi
   case "$AGENT" in
     vsock) echo "vsock:$CID:5555" > "$P/addr" ;;
     tcp)   echo "tcp:127.0.0.1:$((6000 + CID))" > "$P/addr" ;;

@@ -6,4 +6,6 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/run/cy
 if [ -x /run/cymira/lib/cym ] && ! cmp -s /run/cymira/lib/cym /usr/bin/cym; then
   cp /run/cymira/lib/cym /usr/bin/cym.new && mv /usr/bin/cym.new /usr/bin/cym
 fi
-exec /usr/bin/cym agent -v 5555
+# vsock when the nucleus provides it; TCP (reached only via the nucleus's
+# hostfwd) as the fallback transport.
+exec /usr/bin/cym agent -v 5555 -t 5555

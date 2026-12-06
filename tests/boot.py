@@ -8,7 +8,7 @@ Only uses the standard library (pty-based expect).
 import functools, os, pty, re, select, signal, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PROMPT = re.compile(rb"root@cymira:[^\r\n]*[#$] ")
+PROMPT = re.compile(os.environ.get("CYMIRA_PROMPT", r"root@cymira:[^\r\n]*[#$] ").encode())
 print = functools.partial(print, flush=True)
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[a-zA-Z]")
 
@@ -90,7 +90,7 @@ FREEBSD_CHECKS = [
 def run_checks(c, checks):
     failed = 0
     for cmd, rx, desc, *timeout in checks:
-        out = c.run(cmd, timeout=timeout[0] if timeout else 60)
+        out = c.run(cmd, timeout=timeout[0] if timeout else float(os.environ.get("CYMIRA_CMD_TIMEOUT", 60)))
         ok = re.search(rx, out, re.M) is not None
         failed += not ok
         print(f"[{'PASS' if ok else 'FAIL'}] {desc}")

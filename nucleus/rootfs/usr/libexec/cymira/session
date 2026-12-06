@@ -5,8 +5,12 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin TERM=${TERM:-vt100} HOME=/home/root
 . /etc/cymira/nucleus.conf
 S=/run/cymira/personalities/$PRIMARY/state
 printf '\nCymira OS\n'
+WAIT=900
+for arg in $(cat /proc/cmdline); do
+  case "$arg" in cymira.wait=*) WAIT=${arg#*=} ;; esac
+done
 i=0
-while [ "$(cat $S 2>/dev/null)" != up ] && [ $i -lt 900 ]; do
+while [ "$(cat $S 2>/dev/null)" != up ] && [ $i -lt "$WAIT" ]; do
   [ $((i % 10)) -eq 0 ] && printf '.'
   sleep 1; i=$((i+1))
 done
@@ -17,4 +21,9 @@ if [ "$(cat $S 2>/dev/null)" = up ]; then
   exit 0
 fi
 echo "cymira: primary personality '$PRIMARY' failed to start; nucleus shell (see /run/cymira)"
+P=/run/cymira/personalities/$PRIMARY
+echo "--- cymd.log";     tail -n 10 /run/cymira/cymd.log 2>/dev/null
+echo "--- qemu.log";     tail -n 10 $P/qemu.log 2>/dev/null
+echo "--- console.log";  tail -n 15 $P/console.log 2>/dev/null
+echo "---"
 exec /bin/sh -l

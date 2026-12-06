@@ -14,7 +14,8 @@ GitHub issues are the source of truth; this file is a summary.
 - [x] FreeBSD 15.1 personality (TCP agent via hostfwd; `cym` compiled natively on first boot; /home over p9fs)
 - [ ] Windows personality: see docs/WINDOWS.md (branch `windows-personality`)
 - [x] Preserve personality state across rebuilds (in-place store update; agents self-update from /run/cymira/lib)
-- [ ] Verify the x86_64 nucleus boots (q35 + SeaBIOS) and CI covers both arches
+- [x] x86_64 nucleus boots to the Alpine session (verified under full TCG on an arm64 Mac; vsock->TCP fallback; `cymira.accel`)
+- [ ] CI green on both arches (workflow in `.github/workflows/ci.yml`)
 - [ ] Container personalities (OCI rootfs run by crun inside a Linux personality, or by the nucleus)
 
 ## M1.5: Windows personality (opt-in, docs/WINDOWS.md)
