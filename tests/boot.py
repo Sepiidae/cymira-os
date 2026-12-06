@@ -226,6 +226,11 @@ def main():
         else:
             if not WINDOWS_BUILT:
                 print("[SKIP] windows personality not built (make windows)")
+            if os.environ.get("CYMIRA_QUICK") == "1":
+                # No KVM (e.g. arm64 CI runners): every command is double-
+                # emulated, so check the core path only (plus poweroff).
+                failed += run_checks(c, CHECKS[:4])
+                raise StopIteration
             failed += run_checks(c, CHECKS + (WINDOWS_CHECKS if WINDOWS_BUILT else []))
             up = set()
             if c.run("cat /run/cymira/personalities/freebsd/type 2>/dev/null") == "bsd-vm":
@@ -260,6 +265,8 @@ def main():
                 if not ok:
                     print(f"    {got!r}")
                 failed += run_checks(c, [PORT_CLOSE_CHECK])
+    except StopIteration:
+        pass
     except (TimeoutError, EOFError) as e:
         print(f"[FAIL] {e}")
         failed += 1

@@ -1,26 +1,41 @@
 #!/bin/sh
 # Machine shutdown: ask every personality to power off through its own agent,
 # wait for the VMs to exit, then unmount the store. Run by init (::shutdown).
+# Personalities still booting are asked the moment their agent answers (some
+# guests, e.g. FreeBSD/arm64 while booting, ignore the ACPI power button).
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 RUN=/run/cymira
 : > $RUN/shutting-down
 echo "cymira: shutting down personalities" > /dev/console
-for P in $RUN/personalities/*/; do
-  name=$(basename "$P")
-  [ "$(cat "$P/state" 2>/dev/null)" = up ] || continue
-  cmd=$(cat "$P/shutdown" 2>/dev/null)
-  [ -n "$cmd" ] || continue
+asked=" "
+ask() { # NAME DIR
+  cmd=$(cat "$2/shutdown" 2>/dev/null)
+  [ -n "$cmd" ] || return
   # shellcheck disable=SC2086
-  CYM_NOPTY=1 timeout 10 cym exec "$name" $cmd </dev/null >/dev/null 2>&1 &
-done
+  CYMIRA_DIRECT=$(cat "$2/addr") CYM_NOPTY=1 timeout 10 cym exec "$1" $cmd </dev/null >/dev/null 2>&1 &
+  asked="$asked$1 "
+}
 i=0
-while pgrep -f qemu-system >/dev/null && [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done
+while pgrep -f qemu-system >/dev/null && [ $i -lt 90 ]; do
+  for P in $RUN/personalities/*/; do
+    name=$(basename "$P")
+    case "$asked" in *" $name "*) continue ;; esac
+    [ "$name" = nucleus ] && continue
+    case "$(cat "$P/state" 2>/dev/null)" in
+      up) ask "$name" "$P" ;;
+      booting)   # the agent may already answer before cymd marked it up
+        CYMIRA_DIRECT=$(cat "$P/addr") CYM_NOPTY=1 timeout 2 cym exec "$name" true </dev/null >/dev/null 2>&1 &&
+          ask "$name" "$P" ;;
+    esac
+  done
+  sleep 1; i=$((i+1))
+done
 # Anything still running gets the ACPI button, then is killed.
 for m in $RUN/personalities/*/monitor.sock; do
   [ -S "$m" ] && echo system_powerdown | socat - UNIX-CONNECT:"$m" >/dev/null 2>&1
 done
 i=0
-while pgrep -f qemu-system >/dev/null && [ $i -lt 15 ]; do sleep 1; i=$((i+1)); done
+while pgrep -f qemu-system >/dev/null && [ $i -lt 10 ]; do sleep 1; i=$((i+1)); done
 pkill -f qemu-system
 sync
 umount /home 2>/dev/null

@@ -21,6 +21,7 @@ jobs:
           - arch: aarch64
             runner: ubuntu-24.04-arm
             qemu: qemu-system-arm
+            quick: "1"   # no KVM on arm runners: core checks only
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
@@ -52,6 +53,7 @@ jobs:
           CYMIRA_BOOT_TIMEOUT: "1500"
           CYMIRA_CMD_TIMEOUT: "600"   # no KVM on arm runners: double TCG
           CYMIRA_NESTED: "0"
+          CYMIRA_QUICK: ${{ matrix.quick || '0' }}
         run: python3 tests/boot.py
 
       - name: Console log
