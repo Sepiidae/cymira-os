@@ -5,6 +5,8 @@
 IMAGE   ?= cymira-os$(if $(PLATFORM),-$(subst /,-,$(PLATFORM)))
 PLATFORM?=
 OUT     ?= $(CURDIR)/out
+# Personalities to build into the store (each has personalities/<name>/build.sh).
+PERSONALITIES ?= alpine freebsd
 
 .PHONY: all cym kernel guest-boot personalities nucleus store run test docker-image docker-build docker-run clean distclean
 
@@ -17,8 +19,7 @@ kernel:
 guest-boot: kernel
 	scripts/build-guest-boot.sh
 personalities: cym kernel
-	personalities/alpine/build.sh
-	personalities/freebsd/build.sh
+	@set -e; for p in $(PERSONALITIES); do personalities/$$p/build.sh; done
 nucleus: cym kernel
 	scripts/build-nucleus.sh
 store: guest-boot personalities
@@ -36,7 +37,7 @@ docker-image:
 
 docker-build: docker-image
 	mkdir -p $(OUT)
-	docker run --rm $(if $(PLATFORM),--platform $(PLATFORM)) -v $(OUT):/src/out $(IMAGE) make all
+	docker run --rm $(if $(PLATFORM),--platform $(PLATFORM)) -e REIMAGE -e STORE_RESET -v $(OUT):/src/out $(IMAGE) make all PERSONALITIES="$(PERSONALITIES)"
 
 docker-run: docker-image
 	docker run --rm -it $(if $(PLATFORM),--platform $(PLATFORM)) -v $(OUT):/src/out $(IMAGE) scripts/run.sh

@@ -26,6 +26,12 @@ make run                       # interactive boot (Ctrl-a x quits)
 tests/boot.py                  # automated boot + acceptance checks (must pass)
 tests/boot.py 'cmd' 'cmd2'     # boot and run ad-hoc commands in the session
 ```
+Rebuilds keep state: `store.img` is updated in place with `debugfs`. Use
+`REIMAGE=<name>` to replace a personality's disk, or `STORE_RESET=1` to wipe
+everything. The nucleus publishes its `cym` binary and source in
+`/run/cymira/lib/`, and personalities update their agent from there at boot.
+So changing `cym.c` doesn't require reimaging.
+
 Build scripts run **inside the container** (they use `apk --root`, `mkfs.ext4 -d`).
 `out/` may be on a case-insensitive filesystem (macOS). Never extract the kernel
 module tree there; use `extract_modules` from `scripts/common.sh` into a temp dir.

@@ -9,7 +9,7 @@ RUN apk add --no-cache \
         cpio gzip xz e2fsprogs coreutils findutils file \
         curl ca-certificates socat \
         qemu-system-x86_64 qemu-system-aarch64 qemu-img \
-        apk-tools kmod busybox-static zstd xorriso
+        apk-tools kmod busybox-static zstd xorriso e2fsprogs-extra
 
 WORKDIR /src
 COPY . /src

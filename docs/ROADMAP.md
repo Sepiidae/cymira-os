@@ -13,7 +13,7 @@ GitHub issues are the source of truth; this file is a summary.
 ## M1: two operating systems, one machine
 - [x] FreeBSD 15.1 personality (TCP agent via hostfwd; `cym` compiled natively on first boot; /home over p9fs)
 - [ ] Windows personality: see docs/WINDOWS.md (branch `windows-personality`)
-- [ ] Preserve personality state across rebuilds (today `store.img` is regenerated, so FreeBSD reprovisions)
+- [x] Preserve personality state across rebuilds (in-place store update; agents self-update from /run/cymira/lib)
 - [ ] Verify the x86_64 nucleus boots (q35 + SeaBIOS) and CI covers both arches
 - [ ] Container personalities (OCI rootfs run by crun inside a Linux personality, or by the nucleus)
 

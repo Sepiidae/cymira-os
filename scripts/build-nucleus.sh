@@ -8,6 +8,8 @@ apk_root "$R" alpine-baselayout busybox busybox-binsh musl kmod socat \
   "qemu-system-$QEMU_ARCH" ${NUCLEUS_EXTRA_PKGS:-}
 extract_modules "$R"
 install -Dm755 "$OUT/bin/cym" "$R/usr/bin/cym"
+# Source too: personalities that can't run our binary (FreeBSD) rebuild from it.
+install -Dm644 "$ROOT/src/cym/cym.c" "$R/usr/share/cymira/cym.c"
 cp -a "$ROOT/nucleus/rootfs/." "$R/"
 ln -sf /sbin/init "$R/init"
 # The nucleus never needs these; keep it small.

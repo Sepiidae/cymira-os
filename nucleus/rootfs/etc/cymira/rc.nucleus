@@ -33,3 +33,7 @@ fi
 mkdir -p "$STORE/home/root" /home /run/cymira/personalities /run/cymira/routes /run/cymira/bin
 # Identical paths in nucleus and every personality: /home is the shared home.
 mount --bind "$STORE/home" /home
+# Distribute the current agent: personalities update themselves from here at
+# boot, so a nucleus upgrade upgrades every personality's agent too.
+mkdir -p /run/cymira/lib
+cp /usr/bin/cym /usr/share/cymira/cym.c /run/cymira/lib/

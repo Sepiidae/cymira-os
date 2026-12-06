@@ -62,6 +62,11 @@ make docker-run            # boots inside the container (TCG; slow but portable)
 tests/boot.py              # automated boot + acceptance checks
 ```
 
+`store.img` holds the machine's state (personality disks, `/home`), and
+rebuilds update it in place. `make docker-build REIMAGE=alpine` rebuilds one
+personality's disk. `STORE_RESET=1` starts over. `PERSONALITIES="alpine"`
+limits which personalities are built.
+
 To exit QEMU, press `Ctrl-a x`. To build the other architecture, use
 `make docker-build PLATFORM=linux/amd64` (or `linux/arm64`). The nucleus
 always matches the container's architecture.
