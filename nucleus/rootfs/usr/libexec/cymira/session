@@ -1,0 +1,20 @@
+#!/bin/sh
+# The user's console session. It lands directly in the primary personality;
+# the nucleus is never shown unless the primary fails to come up.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin TERM=${TERM:-vt100} HOME=/home/root
+. /etc/cymira/nucleus.conf
+S=/run/cymira/personalities/$PRIMARY/state
+printf '\nCymira OS\n'
+i=0
+while [ "$(cat $S 2>/dev/null)" != up ] && [ $i -lt 900 ]; do
+  [ $((i % 10)) -eq 0 ] && printf '.'
+  sleep 1; i=$((i+1))
+done
+echo
+if [ "$(cat $S 2>/dev/null)" = up ]; then
+  cd /home/root 2>/dev/null
+  cym exec "$PRIMARY" /bin/sh -l
+  exit 0
+fi
+echo "cymira: primary personality '$PRIMARY' failed to start; nucleus shell (see /run/cymira)"
+exec /bin/sh -l

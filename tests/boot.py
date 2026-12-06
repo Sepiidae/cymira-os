@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Boot Cymira under QEMU and drive the console like a user would.
+
+Usage: tests/boot.py [--keep] [CMD ...]
+With no CMDs, runs the default acceptance checks. Exits non-zero on failure.
+Only uses the standard library (pty-based expect).
+"""
+import functools, os, pty, re, select, signal, subprocess, sys, time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PROMPT = re.compile(rb"root@cymira:[^\r\n]*[#$] ")
+print = functools.partial(print, flush=True)
+ANSI = re.compile(rb"\x1b\[[0-9;?]*[a-zA-Z]")
+
+
+class Console:
+    def __init__(self, log):
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            os.execv(os.path.join(ROOT, "scripts/run.sh"), ["run.sh"])
+        self.buf = b""
+        self.log = open(log, "wb")
+
+    def expect(self, pattern, timeout):
+        rx = re.compile(pattern) if isinstance(pattern, bytes) else pattern
+        end = time.time() + timeout
+        while True:
+            m = rx.search(ANSI.sub(b"", self.buf))
+            if m:
+                clean = ANSI.sub(b"", self.buf)
+                out, self.buf = clean[: m.start()], clean[m.end():]
+                return out
+            left = end - time.time()
+            if left <= 0:
+                raise TimeoutError(f"timeout waiting for {rx.pattern!r}; tail={self.buf[-400:]!r}")
+            r, _, _ = select.select([self.fd], [], [], min(left, 1))
+            if r:
+                try:
+                    data = os.read(self.fd, 65536)
+                except OSError:
+                    raise EOFError("console closed")
+                self.log.write(data)
+                self.log.flush()
+                self.buf += data
+
+    def run(self, cmd, timeout=60):
+        os.write(self.fd, cmd.encode() + b"\r")
+        out = self.expect(PROMPT, timeout).decode(errors="replace")
+        lines = out.replace("\r", "").split("\n")
+        return "\n".join(lines[1:]).strip()  # drop the echoed command
+
+    def close(self):
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.kill(self.pid, sig)
+            except OSError:
+                return
+            for _ in range(50):
+                if os.waitpid(self.pid, os.WNOHANG) != (0, 0):
+                    return
+                time.sleep(0.1)
+
+
+CHECKS = [
+    # (command, regex the output must match, description)
+    ("cat /etc/alpine-release", r"^\d+\.\d+", "session lands in the Alpine personality"),
+    ("hostname", r"^cymira$", "unified machine identity"),
+    ("cat /run/cymira/personalities/alpine/state", r"^up$", "registry visible from personality"),
+    ("pwd", r"^/home/root$", "shared home"),
+    ("cym ls", r"alpine\s+up\s+vsock:3:5555", "cym lists personalities"),
+    ("cym exec alpine sh -c 'echo via-portd; exit 3'; echo rc=$?", r"via-portd\s+rc=3", "guest->nucleus->guest round trip through portd"),
+    ("ls /run/cymira/routes | wc -l", r"^[1-9]\d*$", "routes published"),
+    ("echo shared > /home/root/.cymira-test && cat /home/root/.cymira-test", r"^shared$", "home is writable"),
+]
+
+
+def main():
+    args = [a for a in sys.argv[1:] if a != "--keep"]
+    log = os.path.join(ROOT, "out", "boot-test.log")
+    c = Console(log)
+    failed = 0
+    try:
+        t0 = time.time()
+        c.expect(PROMPT, timeout=float(os.environ.get("CYMIRA_BOOT_TIMEOUT", 600)))
+        print(f"booted to personality shell in {time.time() - t0:.1f}s")
+        if args:
+            for cmd in args:
+                print(f"$ {cmd}\n{c.run(cmd, timeout=300)}")
+        else:
+            for cmd, rx, desc in CHECKS:
+                out = c.run(cmd)
+                ok = re.search(rx, out, re.M) is not None
+                failed += not ok
+                print(f"[{'PASS' if ok else 'FAIL'}] {desc}")
+                if not ok:
+                    print(f"    $ {cmd}\n    {out!r}")
+    except (TimeoutError, EOFError) as e:
+        print(f"[FAIL] {e}")
+        failed += 1
+    finally:
+        if "--keep" not in sys.argv:
+            c.close()
+    print(f"console log: {log}")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

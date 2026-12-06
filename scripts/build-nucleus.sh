@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Build the nucleus initramfs: stock Linux userland reduced to init, QEMU,
+# kernel modules and `cym`. No package manager, no services, no shell login.
+. "$(dirname "$0")/common.sh"
+R=$(mktemp -d)
+log "building nucleus ($ARCH)"
+apk_root "$R" alpine-baselayout busybox busybox-binsh musl kmod socat \
+  "qemu-system-$QEMU_ARCH" ${NUCLEUS_EXTRA_PKGS:-}
+extract_modules "$R"
+install -Dm755 "$OUT/bin/cym" "$R/usr/bin/cym"
+cp -a "$ROOT/nucleus/rootfs/." "$R/"
+ln -sf /sbin/init "$R/init"
+# The nucleus never needs these; keep it small.
+rm -rf "$R/etc/apk" "$R/lib/apk" "$R/var/cache/apk" "$R/usr/share/man" "$R/usr/share/doc"
+find "$R/usr/share/qemu" -maxdepth 1 \( -name '*.img' -o -name 'edk2-*' -o -name 'openbios*' \
+  -o -name 'skiboot*' -o -name 'u-boot*' -o -name 'opensbi*' -o -name 'slof*' \
+  -o -name 'palcode*' -o -name 'hppa*' -o -name 's390*' -o -name 'qemu_vga.ndrv' \) \
+  -exec rm -rf {} + 2>/dev/null || true
+log "nucleus rootfs: $(du -sh "$R" | cut -f1)"
+mk_cpio "$R" "$OUT/nucleus.cpio.gz"
+rm -rf "$R"
+log "nucleus initramfs: $(du -h "$OUT/nucleus.cpio.gz" | cut -f1)"

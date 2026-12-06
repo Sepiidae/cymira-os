@@ -1,0 +1,766 @@
+/*
+ * cym - Cymira OS message/port layer.
+ *
+ * One small static binary with several personalities of its own:
+ *
+ *   cym agent [-v PORT] [-t PORT]     run inside a guest personality; executes
+ *                                     requests arriving over vsock and/or TCP.
+ *   cym portd [-v PORT] [-u PATH]     run in the nucleus; the port broker. Clients
+ *                                     anywhere (nucleus or guests) connect here and
+ *                                     name a personality; portd relays the session.
+ *   cym exec NAME [--] CMD [ARGS...]  run CMD inside personality NAME, relaying
+ *                                     stdio, tty, signals and exit status.
+ *   cym which CMD                     print the personality that provides CMD.
+ *   cym ls                            list registered personalities.
+ *   <anything else>                   trampoline: when invoked via a symlink
+ *                                     named e.g. "pkg", look up the route for
+ *                                     "pkg" and exec it in its personality.
+ *
+ * The registry is the filesystem (Mach's name server, minimally):
+ *   $CYMIRA_RUN/personalities/NAME/addr   "vsock:CID:PORT" or "tcp:HOST:PORT"
+ *   $CYMIRA_RUN/routes/CMD                personality NAME providing CMD
+ * CYMIRA_RUN defaults to /run/cymira.
+ *
+ * Clients reach portd at $CYMIRA_PORTD, else unix:$CYMIRA_RUN/portd.sock if it
+ * exists, else vsock:2:5554 (the nucleus as seen from a guest).
+ *
+ * Wire protocol (all integers big-endian):
+ *   route    := "CYMR" str personality     client -> portd, then request...
+ *   request  := "CYM1" u32 flags u16 rows u16 cols u32 nargs u32 nenv
+ *               str cwd  str arg[nargs]  str env[nenv]
+ *   str      := u32 len, bytes
+ *   frame    := u8 type, u32 len, payload
+ *     'I' stdin  (len 0 => EOF)       client -> agent
+ *     'W' winsize u16 rows u16 cols   client -> agent
+ *     'S' signal  u8 signo            client -> agent
+ *     'O' stdout / 'E' stderr          agent -> client
+ *     'X' exit    u32 status          agent -> client (last frame)
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <libgen.h>
+#include <netdb.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <termios.h>
+#include <unistd.h>
+#include <dirent.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <sys/un.h>
+#ifdef __linux__
+#include <linux/vm_sockets.h>
+#endif
+
+#define CYM_MAGIC "CYM1"
+#define CYM_DEFAULT_PORT 5555
+#define CYM_PORTD_PORT 5554
+#define CYM_ROUTE_MAGIC "CYMR"
+#define FLAG_PTY 1u
+#define MAX_STR (1u << 20)
+#define MAX_ITEMS 4096
+
+static const char *run_dir(void) {
+	const char *r = getenv("CYMIRA_RUN");
+	return r && *r ? r : "/run/cymira";
+}
+
+static void die(const char *fmt, ...) {
+	va_list ap;
+	va_start(ap, fmt);
+	fputs("cym: ", stderr);
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+	fputc('\n', stderr);
+	exit(127);
+}
+
+/* ---------- I/O helpers ---------- */
+
+static int write_all(int fd, const void *buf, size_t n) {
+	const char *p = buf;
+	while (n) {
+		ssize_t w = write(fd, p, n);
+		if (w < 0) {
+			if (errno == EINTR) continue;
+			return -1;
+		}
+		p += w;
+		n -= (size_t)w;
+	}
+	return 0;
+}
+
+static int read_all(int fd, void *buf, size_t n) {
+	char *p = buf;
+	while (n) {
+		ssize_t r = read(fd, p, n);
+		if (r < 0) {
+			if (errno == EINTR) continue;
+			return -1;
+		}
+		if (r == 0) return -1;
+		p += r;
+		n -= (size_t)r;
+	}
+	return 0;
+}
+
+static void put32(unsigned char *p, uint32_t v) {
+	p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v;
+}
+static uint32_t get32(const unsigned char *p) {
+	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+static void put16(unsigned char *p, uint16_t v) { p[0] = v >> 8; p[1] = v; }
+static uint16_t get16(const unsigned char *p) { return (uint16_t)(p[0] << 8 | p[1]); }
+
+static int send_frame(int fd, char type, const void *data, uint32_t len) {
+	unsigned char h[5];
+	h[0] = (unsigned char)type;
+	put32(h + 1, len);
+	if (write_all(fd, h, 5) < 0) return -1;
+	return len ? write_all(fd, data, len) : 0;
+}
+
+/* Reads a frame header; payload is read by caller into buf (cap bytes). */
+static int recv_frame(int fd, char *type, unsigned char *buf, uint32_t cap, uint32_t *len) {
+	unsigned char h[5];
+	if (read_all(fd, h, 5) < 0) return -1;
+	*type = (char)h[0];
+	*len = get32(h + 1);
+	if (*len > cap) return -1;
+	return *len ? read_all(fd, buf, *len) : 0;
+}
+
+static int send_u32(int fd, uint32_t v) {
+	unsigned char b[4];
+	put32(b, v);
+	return write_all(fd, b, 4);
+}
+static int send_str(int fd, const char *s) {
+	uint32_t n = (uint32_t)strlen(s);
+	if (send_u32(fd, n) < 0) return -1;
+	return write_all(fd, s, n);
+}
+static char *recv_str(int fd) {
+	unsigned char b[4];
+	if (read_all(fd, b, 4) < 0) return NULL;
+	uint32_t n = get32(b);
+	if (n > MAX_STR) return NULL;
+	char *s = malloc(n + 1);
+	if (!s) return NULL;
+	if (n && read_all(fd, s, n) < 0) { free(s); return NULL; }
+	s[n] = 0;
+	return s;
+}
+
+/* ---------- addressing ---------- */
+
+/* addr: "vsock:CID:PORT" | "tcp:HOST:PORT" | "unix:PATH" */
+static int connect_addr(const char *addr) {
+	char buf[256];
+	if (!strncmp(addr, "unix:", 5)) {
+		struct sockaddr_un su = {0};
+		su.sun_family = AF_UNIX;
+		snprintf(su.sun_path, sizeof su.sun_path, "%s", addr + 5);
+		su.sun_path[strcspn(su.sun_path, "\r\n")] = 0;
+		int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		if (fd < 0) return -1;
+		if (connect(fd, (struct sockaddr *)&su, sizeof su) < 0) { close(fd); return -1; }
+		return fd;
+	}
+	snprintf(buf, sizeof buf, "%s", addr);
+	buf[strcspn(buf, "\r\n")] = 0;
+	char *kind = buf, *host = strchr(buf, ':');
+	if (!host) return -1;
+	*host++ = 0;
+	char *port = strrchr(host, ':');
+	if (!port) return -1;
+	*port++ = 0;
+
+	if (!strcmp(kind, "vsock")) {
+#ifdef AF_VSOCK
+		int fd = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		if (fd < 0) return -1;
+		struct sockaddr_vm sa = {0};
+		sa.svm_family = AF_VSOCK;
+		sa.svm_cid = (unsigned)strtoul(host, NULL, 10);
+		sa.svm_port = (unsigned)strtoul(port, NULL, 10);
+		if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) { close(fd); return -1; }
+		return fd;
+#else
+		errno = EAFNOSUPPORT;
+		return -1;
+#endif
+	}
+	if (!strcmp(kind, "tcp")) {
+		struct addrinfo hints = {0}, *res, *ai;
+		hints.ai_socktype = SOCK_STREAM;
+		if (getaddrinfo(host, port, &hints, &res) != 0) return -1;
+		int fd = -1;
+		for (ai = res; ai; ai = ai->ai_next) {
+			fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
+			if (fd < 0) continue;
+			if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
+			close(fd);
+			fd = -1;
+		}
+		freeaddrinfo(res);
+		if (fd >= 0) {
+			int one = 1;
+			setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+		}
+		return fd;
+	}
+	errno = EINVAL;
+	return -1;
+}
+
+static int read_file(const char *path, char *buf, size_t cap) {
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return -1;
+	ssize_t n = read(fd, buf, cap - 1);
+	close(fd);
+	if (n < 0) return -1;
+	buf[n] = 0;
+	buf[strcspn(buf, "\r\n")] = 0;
+	return 0;
+}
+
+static int lookup_personality(const char *name, char *addr, size_t cap) {
+	char path[512];
+	snprintf(path, sizeof path, "%s/personalities/%s/addr", run_dir(), name);
+	return read_file(path, addr, cap);
+}
+
+static int lookup_route(const char *cmd, char *name, size_t cap) {
+	char path[512];
+	if (strchr(cmd, '/')) return -1;
+	snprintf(path, sizeof path, "%s/routes/%s", run_dir(), cmd);
+	return read_file(path, name, cap);
+}
+
+/* ---------- client ---------- */
+
+static struct termios saved_tio;
+static int tio_saved;
+static volatile sig_atomic_t got_winch, got_sig;
+
+static void restore_tty(void) {
+	if (tio_saved) tcsetattr(STDIN_FILENO, TCSANOW, &saved_tio);
+}
+static void on_winch(int s) { (void)s; got_winch = 1; }
+static void on_fwd(int s) { got_sig = s; }
+
+static const char *fwd_env[] = {"TERM", "LANG", "LC_ALL", "USER", "LOGNAME", "HOME",
+                                "COLORTERM", "CYMIRA_SESSION", NULL};
+
+static const char *portd_addr(void) {
+	static char buf[600];
+	const char *e = getenv("CYMIRA_PORTD");
+	if (e && *e) return e;
+	snprintf(buf, sizeof buf, "%s/portd.sock", run_dir());
+	if (access(buf, F_OK) == 0) {
+		memmove(buf + 5, buf, strlen(buf) + 1);
+		memcpy(buf, "unix:", 5);
+		return buf;
+	}
+	snprintf(buf, sizeof buf, "vsock:2:%d", CYM_PORTD_PORT);
+	return buf;
+}
+
+static int client_exec(const char *personality, int argc, char **argv) {
+	const char *pa = portd_addr();
+	int fd = connect_addr(pa);
+	if (fd < 0 && !strncmp(pa, "unix:", 5) && !getenv("CYMIRA_PORTD")) {
+		/* Inside a guest the registry is shared over 9p, so the nucleus's
+		 * unix socket is visible but not connectable: use vsock instead. */
+		static char vs[32];
+		snprintf(vs, sizeof vs, "vsock:2:%d", CYM_PORTD_PORT);
+		pa = vs;
+		fd = connect_addr(pa);
+	}
+	if (fd < 0) die("cannot reach port broker at %s: %s", pa, strerror(errno));
+	if (write_all(fd, CYM_ROUTE_MAGIC, 4) < 0 || send_str(fd, personality) < 0)
+		die("send failed");
+	{
+		unsigned char ok;
+		if (read_all(fd, &ok, 1) < 0) die("port broker hung up");
+		if (ok != 0) die("personality '%s' is unknown or unreachable", personality);
+	}
+
+	int pty = isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) && !getenv("CYM_NOPTY");
+	struct winsize ws = {24, 80, 0, 0};
+	if (pty) ioctl(STDIN_FILENO, TIOCGWINSZ, &ws);
+
+	char cwd[4096];
+	if (!getcwd(cwd, sizeof cwd)) strcpy(cwd, "/");
+
+	int nenv = 0;
+	for (int i = 0; fwd_env[i]; i++)
+		if (getenv(fwd_env[i])) nenv++;
+
+	unsigned char hdr[20];
+	memcpy(hdr, CYM_MAGIC, 4);
+	put32(hdr + 4, pty ? FLAG_PTY : 0);
+	put16(hdr + 8, ws.ws_row);
+	put16(hdr + 10, ws.ws_col);
+	put32(hdr + 12, (uint32_t)argc);
+	put32(hdr + 16, (uint32_t)nenv);
+	if (write_all(fd, hdr, sizeof hdr) < 0 || send_str(fd, cwd) < 0) die("send failed");
+	for (int i = 0; i < argc; i++)
+		if (send_str(fd, argv[i]) < 0) die("send failed");
+	for (int i = 0; fwd_env[i]; i++) {
+		const char *v = getenv(fwd_env[i]);
+		if (!v) continue;
+		char kv[4096];
+		snprintf(kv, sizeof kv, "%s=%s", fwd_env[i], v);
+		if (send_str(fd, kv) < 0) die("send failed");
+	}
+
+	if (pty) {
+		if (tcgetattr(STDIN_FILENO, &saved_tio) == 0) {
+			struct termios raw = saved_tio;
+			cfmakeraw(&raw);
+			tio_saved = 1;
+			atexit(restore_tty);
+			tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+		}
+		signal(SIGWINCH, on_winch);
+	} else {
+		signal(SIGINT, on_fwd);
+		signal(SIGTERM, on_fwd);
+		signal(SIGHUP, on_fwd);
+		signal(SIGQUIT, on_fwd);
+	}
+	signal(SIGPIPE, SIG_IGN);
+
+	static unsigned char buf[65536];
+	int stdin_open = 1;
+	for (;;) {
+		if (got_winch) {
+			got_winch = 0;
+			unsigned char w[4];
+			ioctl(STDIN_FILENO, TIOCGWINSZ, &ws);
+			put16(w, ws.ws_row);
+			put16(w + 2, ws.ws_col);
+			send_frame(fd, 'W', w, 4);
+		}
+		if (got_sig) {
+			unsigned char s = (unsigned char)got_sig;
+			got_sig = 0;
+			send_frame(fd, 'S', &s, 1);
+		}
+		struct pollfd p[2] = {{fd, POLLIN, 0}, {STDIN_FILENO, POLLIN, 0}};
+		int n = poll(p, stdin_open ? 2 : 1, -1);
+		if (n < 0) {
+			if (errno == EINTR) continue;
+			die("poll: %s", strerror(errno));
+		}
+		if (stdin_open && (p[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+			ssize_t r = read(STDIN_FILENO, buf, sizeof buf);
+			if (r > 0) {
+				if (send_frame(fd, 'I', buf, (uint32_t)r) < 0) break;
+			} else if (r == 0 || (r < 0 && errno != EINTR && errno != EAGAIN)) {
+				stdin_open = 0;
+				send_frame(fd, 'I', NULL, 0);
+			}
+		}
+		if (p[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+			char type;
+			uint32_t len;
+			if (recv_frame(fd, &type, buf, sizeof buf, &len) < 0) break;
+			if (type == 'O') write_all(STDOUT_FILENO, buf, len);
+			else if (type == 'E') write_all(STDERR_FILENO, buf, len);
+			else if (type == 'X' && len == 4) {
+				restore_tty();
+				close(fd);
+				return (int)get32(buf);
+			}
+		}
+	}
+	restore_tty();
+	fprintf(stderr, "cym: connection to '%s' lost\n", personality);
+	return 255;
+}
+
+/* ---------- agent ---------- */
+
+static void agent_session(int conn) {
+	unsigned char hdr[20];
+	if (read_all(conn, hdr, sizeof hdr) < 0 || memcmp(hdr, CYM_MAGIC, 4)) _exit(1);
+	uint32_t flags = get32(hdr + 4);
+	struct winsize ws = {get16(hdr + 8), get16(hdr + 10), 0, 0};
+	uint32_t nargs = get32(hdr + 12), nenv = get32(hdr + 16);
+	if (nargs == 0 || nargs > MAX_ITEMS || nenv > MAX_ITEMS) _exit(1);
+	char *cwd = recv_str(conn);
+	char **args = calloc(nargs + 1, sizeof *args);
+	char **envs = calloc(nenv + 1, sizeof *envs);
+	if (!cwd || !args || !envs) _exit(1);
+	for (uint32_t i = 0; i < nargs; i++)
+		if (!(args[i] = recv_str(conn))) _exit(1);
+	for (uint32_t i = 0; i < nenv; i++)
+		if (!(envs[i] = recv_str(conn))) _exit(1);
+
+	int pty = flags & FLAG_PTY;
+	int in_w = -1, out_r = -1, err_r = -1, master = -1;
+	int pin[2], pout[2], perr[2];
+
+	if (pty) {
+		master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+		if (master < 0 || grantpt(master) || unlockpt(master)) _exit(1);
+		ioctl(master, TIOCSWINSZ, &ws);
+	} else {
+		if (pipe2(pin, O_CLOEXEC) || pipe2(pout, O_CLOEXEC) || pipe2(perr, O_CLOEXEC)) _exit(1);
+	}
+
+	signal(SIGCHLD, SIG_DFL);
+	pid_t child = fork();
+	if (child < 0) _exit(1);
+	if (child == 0) {
+		setsid();
+		if (pty) {
+			int slave = open(ptsname(master), O_RDWR);
+			if (slave < 0) _exit(126);
+			ioctl(slave, TIOCSCTTY, 0);
+			dup2(slave, 0); dup2(slave, 1); dup2(slave, 2);
+			if (slave > 2) close(slave);
+		} else {
+			dup2(pin[0], 0); dup2(pout[1], 1); dup2(perr[1], 2);
+		}
+		for (uint32_t i = 0; i < nenv; i++) putenv(envs[i]);
+		if (!getenv("PATH")) setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
+		if (chdir(cwd) < 0 && chdir(getenv("HOME") ? getenv("HOME") : "/") < 0) (void)chdir("/");
+		signal(SIGPIPE, SIG_DFL);
+		execvp(args[0], args);
+		fprintf(stderr, "cym: %s: %s\n", args[0], strerror(errno));
+		_exit(errno == ENOENT ? 127 : 126);
+	}
+
+	if (pty) {
+		out_r = master;
+		in_w = master;
+	} else {
+		close(pin[0]); close(pout[1]); close(perr[1]);
+		in_w = pin[1]; out_r = pout[0]; err_r = perr[0];
+	}
+
+	static unsigned char buf[65536];
+	int conn_open = 1;
+	while (out_r >= 0 || err_r >= 0) {
+		struct pollfd p[3];
+		int np = 0, iconn = -1, iout = -1, ierr = -1;
+		if (conn_open) { iconn = np; p[np++] = (struct pollfd){conn, POLLIN, 0}; }
+		if (out_r >= 0) { iout = np; p[np++] = (struct pollfd){out_r, POLLIN, 0}; }
+		if (err_r >= 0) { ierr = np; p[np++] = (struct pollfd){err_r, POLLIN, 0}; }
+		if (poll(p, np, -1) < 0) {
+			if (errno == EINTR) continue;
+			break;
+		}
+		if (iout >= 0 && p[iout].revents) {
+			ssize_t r = read(out_r, buf, sizeof buf);
+			if (r > 0) send_frame(conn, 'O', buf, (uint32_t)r);
+			else if (r == 0 || errno != EINTR) {
+				if (out_r != master) close(out_r);
+				out_r = -1;
+			}
+		}
+		if (ierr >= 0 && p[ierr].revents) {
+			ssize_t r = read(err_r, buf, sizeof buf);
+			if (r > 0) send_frame(conn, 'E', buf, (uint32_t)r);
+			else if (r == 0 || errno != EINTR) { close(err_r); err_r = -1; }
+		}
+		if (iconn >= 0 && p[iconn].revents) {
+			char type;
+			uint32_t len;
+			if (recv_frame(conn, &type, buf, sizeof buf, &len) < 0) {
+				/* client went away: hang up the session */
+				conn_open = 0;
+				kill(-child, SIGHUP);
+				continue;
+			}
+			if (type == 'I') {
+				if (len) {
+					if (in_w >= 0) write_all(in_w, buf, len);
+				} else if (!pty && in_w >= 0) {
+					close(in_w);
+					in_w = -1;
+				}
+			} else if (type == 'W' && len == 4 && pty) {
+				struct winsize w = {get16(buf), get16(buf + 2), 0, 0};
+				ioctl(master, TIOCSWINSZ, &w);
+			} else if (type == 'S' && len == 1) {
+				kill(-child, buf[0]);
+			}
+		}
+	}
+
+	int st = 0;
+	while (waitpid(child, &st, 0) < 0 && errno == EINTR) {}
+	uint32_t code = WIFEXITED(st) ? (uint32_t)WEXITSTATUS(st)
+	                : WIFSIGNALED(st) ? 128u + (uint32_t)WTERMSIG(st) : 255u;
+	unsigned char c[4];
+	put32(c, code);
+	if (conn_open) send_frame(conn, 'X', c, 4);
+	_exit(0);
+}
+
+static int listen_vsock(unsigned port) {
+#ifdef AF_VSOCK
+	int fd = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0) return -1;
+	struct sockaddr_vm sa = {0};
+	sa.svm_family = AF_VSOCK;
+	sa.svm_cid = VMADDR_CID_ANY;
+	sa.svm_port = port;
+	if (bind(fd, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(fd, 64) < 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+#else
+	(void)port;
+	errno = EAFNOSUPPORT;
+	return -1;
+#endif
+}
+
+static int listen_tcp(unsigned port) {
+	int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0) return -1;
+	int one = 1;
+	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+	struct sockaddr_in sa = {0};
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons((uint16_t)port);
+	sa.sin_addr.s_addr = htonl(INADDR_ANY);
+	if (bind(fd, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(fd, 64) < 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+__attribute__((noreturn)) static int agent_main(int argc, char **argv) {
+	unsigned vport = CYM_DEFAULT_PORT, tport = 0;
+	int opt;
+	while ((opt = getopt(argc, argv, "v:t:")) != -1) {
+		if (opt == 'v') vport = (unsigned)atoi(optarg);
+		else if (opt == 't') tport = (unsigned)atoi(optarg);
+		else die("usage: cym agent [-v VSOCK_PORT|0] [-t TCP_PORT]");
+	}
+	int lfd[2] = {-1, -1}, n = 0;
+	if (vport) {
+		lfd[n] = listen_vsock(vport);
+		if (lfd[n] >= 0) n++;
+		else fprintf(stderr, "cym agent: vsock:%u unavailable: %s\n", vport, strerror(errno));
+	}
+	if (tport) {
+		lfd[n] = listen_tcp(tport);
+		if (lfd[n] >= 0) n++;
+		else fprintf(stderr, "cym agent: tcp:%u unavailable: %s\n", tport, strerror(errno));
+	}
+	if (!n) die("agent: no listeners");
+	fprintf(stderr, "cym agent: ready (vsock:%u tcp:%u)\n", vport, tport);
+
+	struct sigaction sa = {0};
+	sa.sa_handler = SIG_IGN;
+	sa.sa_flags = SA_NOCLDWAIT;
+	sigaction(SIGCHLD, &sa, NULL);
+	signal(SIGPIPE, SIG_IGN);
+
+	for (;;) {
+		struct pollfd p[2] = {{lfd[0], POLLIN, 0}, {lfd[1], POLLIN, 0}};
+		if (poll(p, n, -1) < 0) continue;
+		for (int i = 0; i < n; i++) {
+			if (!(p[i].revents & POLLIN)) continue;
+			int c = accept4(lfd[i], NULL, NULL, SOCK_CLOEXEC);
+			if (c < 0) continue;
+			pid_t pid = fork();
+			if (pid == 0) {
+				close(lfd[0]);
+				if (n > 1) close(lfd[1]);
+				agent_session(c);
+			}
+			close(c);
+		}
+	}
+}
+
+/* ---------- portd: the port broker ---------- */
+
+static void splice_fds(int a, int b) {
+	static unsigned char buf[65536];
+	int open_a = 1, open_b = 1;
+	while (open_a || open_b) {
+		struct pollfd p[2] = {{open_a ? a : -1, POLLIN, 0}, {open_b ? b : -1, POLLIN, 0}};
+		if (poll(p, 2, -1) < 0) {
+			if (errno == EINTR) continue;
+			break;
+		}
+		for (int i = 0; i < 2; i++) {
+			if (!p[i].revents) continue;
+			int from = i ? b : a, to = i ? a : b;
+			ssize_t r = read(from, buf, sizeof buf);
+			if (r <= 0) {
+				if (r < 0 && errno == EINTR) continue;
+				shutdown(to, SHUT_WR);
+				if (i) open_b = 0; else open_a = 0;
+			} else if (write_all(to, buf, (size_t)r) < 0) {
+				return;
+			}
+		}
+	}
+}
+
+static void portd_session(int c) {
+	unsigned char m[4];
+	char addr[256];
+	unsigned char fail = 1, ok = 0;
+	if (read_all(c, m, 4) < 0 || memcmp(m, CYM_ROUTE_MAGIC, 4)) _exit(1);
+	char *name = recv_str(c);
+	if (!name || !*name || strchr(name, '/') || name[0] == '.') { write_all(c, &fail, 1); _exit(1); }
+	if (lookup_personality(name, addr, sizeof addr) < 0) { write_all(c, &fail, 1); _exit(1); }
+	int t = connect_addr(addr);
+	if (t < 0) { write_all(c, &fail, 1); _exit(1); }
+	write_all(c, &ok, 1);
+	splice_fds(c, t);
+	_exit(0);
+}
+
+static int listen_unix(const char *path) {
+	struct sockaddr_un su = {0};
+	su.sun_family = AF_UNIX;
+	if (strlen(path) >= sizeof su.sun_path) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+	memcpy(su.sun_path, path, strlen(path) + 1);
+	unlink(path);
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0) return -1;
+	if (bind(fd, (struct sockaddr *)&su, sizeof su) < 0 || listen(fd, 64) < 0) {
+		close(fd);
+		return -1;
+	}
+	chmod(path, 0666);
+	return fd;
+}
+
+static int listen_vsock(unsigned port);
+
+__attribute__((noreturn)) static int portd_main(int argc, char **argv) {
+	unsigned vport = CYM_PORTD_PORT;
+	char upath[512];
+	snprintf(upath, sizeof upath, "%s/portd.sock", run_dir());
+	int opt;
+	while ((opt = getopt(argc, argv, "v:u:")) != -1) {
+		if (opt == 'v') vport = (unsigned)atoi(optarg);
+		else if (opt == 'u') snprintf(upath, sizeof upath, "%s", optarg);
+		else die("usage: cym portd [-v VSOCK_PORT|0] [-u UNIX_PATH]");
+	}
+	int lfd[2], n = 0;
+	if ((lfd[n] = listen_unix(upath)) >= 0) n++;
+	else fprintf(stderr, "cym portd: unix:%s unavailable: %s\n", upath, strerror(errno));
+	if (vport) {
+		if ((lfd[n] = listen_vsock(vport)) >= 0) n++;
+		else fprintf(stderr, "cym portd: vsock:%u unavailable: %s\n", vport, strerror(errno));
+	}
+	if (!n) die("portd: no listeners");
+	fprintf(stderr, "cym portd: ready (unix:%s vsock:%u)\n", upath, vport);
+
+	struct sigaction sa = {0};
+	sa.sa_handler = SIG_IGN;
+	sa.sa_flags = SA_NOCLDWAIT;
+	sigaction(SIGCHLD, &sa, NULL);
+	signal(SIGPIPE, SIG_IGN);
+	for (;;) {
+		struct pollfd p[2] = {{lfd[0], POLLIN, 0}, {n > 1 ? lfd[1] : -1, POLLIN, 0}};
+		if (poll(p, 2, -1) < 0) continue;
+		for (int i = 0; i < n; i++) {
+			if (!(p[i].revents & POLLIN)) continue;
+			int c = accept4(lfd[i], NULL, NULL, SOCK_CLOEXEC);
+			if (c < 0) continue;
+			if (fork() == 0) {
+				for (int j = 0; j < n; j++) close(lfd[j]);
+				portd_session(c);
+			}
+			close(c);
+		}
+	}
+}
+
+/* ---------- misc commands ---------- */
+
+static int cmd_ls(void) {
+	char path[512];
+	snprintf(path, sizeof path, "%s/personalities", run_dir());
+	DIR *d = opendir(path);
+	if (!d) return 1;
+	struct dirent *e;
+	while ((e = readdir(d))) {
+		if (e->d_name[0] == '.') continue;
+		char addr[256] = "?", st[64] = "unknown", f[1024];
+		snprintf(f, sizeof f, "%s/%s/addr", path, e->d_name);
+		read_file(f, addr, sizeof addr);
+		snprintf(f, sizeof f, "%s/%s/state", path, e->d_name);
+		read_file(f, st, sizeof st);
+		printf("%-16s %-10s %s\n", e->d_name, st, addr);
+	}
+	closedir(d);
+	return 0;
+}
+
+static void usage(void) {
+	fputs("usage: cym agent [-v PORT] [-t PORT]\n"
+	      "       cym portd [-v PORT] [-u PATH]\n"
+	      "       cym exec PERSONALITY [--] CMD [ARGS...]\n"
+	      "       cym which CMD\n"
+	      "       cym ls\n",
+	      stderr);
+	exit(2);
+}
+
+int main(int argc, char **argv) {
+	char *self = basename(argv[0]);
+	if (strcmp(self, "cym") != 0) {
+		/* trampoline mode */
+		char name[256];
+		if (lookup_route(self, name, sizeof name) < 0) die("%s: no route to any personality", self);
+		argv[0] = self;
+		return client_exec(name, argc, argv);
+	}
+	if (argc < 2) usage();
+	if (!strcmp(argv[1], "agent")) return agent_main(argc - 1, argv + 1);
+	if (!strcmp(argv[1], "portd")) return portd_main(argc - 1, argv + 1);
+	if (!strcmp(argv[1], "ls")) return cmd_ls();
+	if (!strcmp(argv[1], "which")) {
+		char name[256];
+		if (argc != 3) usage();
+		if (lookup_route(argv[2], name, sizeof name) < 0) return 1;
+		puts(name);
+		return 0;
+	}
+	if (!strcmp(argv[1], "exec")) {
+		if (argc < 4) usage();
+		int i = 3;
+		if (!strcmp(argv[i], "--")) i++;
+		if (i >= argc) usage();
+		return client_exec(argv[2], argc - i, argv + i);
+	}
+	usage();
+	return 2;
+}

@@ -1,0 +1,28 @@
+#!/bin/sh
+# Bring the personality up and plug it into the Cymira nucleus.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mkdir -p /dev/pts /dev/shm
+mount -t devpts -o gid=5,mode=620 devpts /dev/pts
+mount -t tmpfs -o mode=1777 tmpfs /dev/shm
+mount -t tmpfs -o mode=755 tmpfs /run
+mount -t tmpfs -o mode=1777 tmpfs /tmp
+mount -o remount,rw /
+
+# Every personality presents the same machine identity.
+hostname cymira
+
+for m in vsock vmw_vsock_virtio_transport virtio_net 9pnet_virtio 9p; do modprobe -q $m; done
+
+ip link set lo up
+if ip link show eth0 >/dev/null 2>&1; then
+  ip link set eth0 up
+  udhcpc -i eth0 -b -q -t 10 >/dev/null 2>&1
+fi
+
+# Shared state from the nucleus: unified home and the port registry.
+mkdir -p /run/cymira /home
+mount -t 9p -o trans=virtio,version=9p2000.L,ro cymrun /run/cymira 2>/dev/null
+mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=none cymhome /home 2>/dev/null
+mkdir -p /home/root 2>/dev/null

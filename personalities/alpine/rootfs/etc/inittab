@@ -1,0 +1,8 @@
+# Cymira guest personality (Alpine). Deliberately tiny: no openrc.
+::sysinit:/etc/cymira/rc.init
+::respawn:/etc/cymira/agent
+::ctrlaltdel:/sbin/reboot
+::shutdown:/bin/umount -a -r
+# Debug console (visible only in the nucleus console log / monitor):
+ttyAMA0::respawn:/sbin/getty -n -l /bin/sh -L 115200 ttyAMA0 vt100
+ttyS0::respawn:/sbin/getty -n -l /bin/sh -L 115200 ttyS0 vt100

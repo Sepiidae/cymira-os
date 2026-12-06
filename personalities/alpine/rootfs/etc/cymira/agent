@@ -1,0 +1,5 @@
+#!/bin/sh
+# Commands from other personalities are reachable via /run/cymira/bin,
+# which is last on PATH so this personality's own tools always win.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/run/cymira/bin
+exec /usr/bin/cym agent -v 5555

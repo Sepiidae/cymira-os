@@ -1,0 +1,51 @@
+# AGENTS.md
+
+Guidance for AI agents (and humans) working on Cymira OS.
+
+## What this project is
+A Mach-style OS. A minimal Linux **nucleus** runs whole operating systems as
+**personalities** (QEMU/KVM guests) and merges them so the user sees one
+machine. Read `README.md`, then `docs/ARCHITECTURE.md`, before changing anything.
+
+## Principles (please don't violate these)
+1. **The nucleus stays minimal.** If a feature can live in a personality or a
+   container, put it there. The nucleus is busybox + QEMU + `cym`. Adding a
+   package to `scripts/build-nucleus.sh` needs a reason in the PR.
+2. **The kernel is stock.** We use Alpine's `linux-virt` unmodified. No kernel patches.
+3. **Keep the illusion.** Anything the user can see (hostname, paths, PATH,
+   prompts, exit codes) must look identical whichever personality it comes from.
+4. **One small binary for IPC.** `src/cym/cym.c` is dependency-free C99 + POSIX
+   and must stay portable to FreeBSD (no Linux-only calls outside `#ifdef __linux__`).
+5. **Both arches.** Everything must build for `aarch64` and `x86_64`.
+
+## Build and test
+```sh
+make docker-build              # all artifacts into ./out (arch = container arch)
+make docker-build PLATFORM=linux/amd64
+make run                       # interactive boot (Ctrl-a x quits)
+tests/boot.py                  # automated boot + acceptance checks (must pass)
+tests/boot.py 'cmd' 'cmd2'     # boot and run ad-hoc commands in the session
+```
+Build scripts run **inside the container** (they use `apk --root`, `mkfs.ext4 -d`).
+`out/` may be on a case-insensitive filesystem (macOS). Never extract the kernel
+module tree there; use `extract_modules` from `scripts/common.sh` into a temp dir.
+
+## Debugging a boot
+- From the session shell: `cat /run/cymira/cymd.log`,
+  `cat /run/cymira/personalities/<name>/{state,console.log,qemu.log}`
+- If the primary personality fails, the console falls back to a nucleus shell.
+- Guest serial consoles are logged to `console.log`. The QEMU monitor is at `monitor.sock`.
+
+## Adding a personality
+1. Create `personalities/<name>/` with `personality.conf` (unique `CID`,
+   `PRIORITY`, `TYPE`) and a `build.sh` that writes
+   `$OUT/store/personalities/<name>/{personality.conf,<disk>}`.
+2. The guest must run `cym agent` (vsock 5555, or `-t` TCP), mount `cymhome`
+   at `/home`, mount `cymrun` read-only at `/run/cymira`, set hostname
+   `cymira`, and append `/run/cymira/bin` to the end of `PATH`.
+3. Add its build to the `personalities` target in the `Makefile`, and extend `tests/boot.py`.
+
+## Workflow
+- Track work in GitHub issues (`Sepiidae/cymira-os`); reference them in commits.
+- Small commits. `tests/boot.py` must pass before pushing.
+- Update `docs/` when behaviour changes.

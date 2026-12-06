@@ -1,0 +1,86 @@
+# Cymira OS
+
+Cymira is a Mach-style operating system that merges several operating systems
+into one installation. You sit at one shell on one machine (`root@cymira`),
+and commands, files and services from **every** installed OS are available
+there. You don't need to know which OS a program belongs to.
+
+It works the way Mach ran Unix as a *server* on a microkernel. Cymira's
+**nucleus** is deliberately tiny and does almost nothing itself. Each real
+OS runs as a **personality** (a QEMU/KVM guest, with containers planned), and
+a small message layer stitches them together.
+
+```
+            ┌──────────── what the user sees: one machine, "cymira" ──────────────┐
+            │  $ apk add htop      # Alpine tool                                  │
+            │  $ pkg install tmux  # FreeBSD tool, same shell, same $HOME         │
+            └────────────────────────────────────────────────────────────────────┘
+   ┌─────────────────────┐ ┌─────────────────────┐ ┌─────────────────────┐
+   │ personality: alpine │ │ personality: freebsd│ │ personality: ...    │
+   │  cym agent (vsock)  │ │  cym agent (tcp)    │ │  (containers, ...)  │
+   └─────────▲───────────┘ └─────────▲───────────┘ └─────────▲───────────┘
+             │ virtio-vsock / virtio-net / virtio-9p (/home, /run/cymira)
+   ┌─────────┴───────────────────────┴───────────────────────┴───────────┐
+   │ nucleus: Linux (Alpine linux-virt) + busybox init + QEMU + `cym`      │
+   │   cym portd  - port broker (Mach name server / port rights)           │
+   │   cymd       - personality supervisor, publishes command routes       │
+   └───────────────────────────────────────────────────────────────────────┘
+                     hardware (or QEMU/HVF/KVM during development)
+```
+
+## Status
+
+Early, but it works end to end on arm64. `make docker-build && make run` boots
+the nucleus and starts the Alpine personality under nested KVM in about 1 s.
+The console drops you straight into a shell in that personality. The shared
+home, unified hostname, port broker and command routes all work. See
+[docs/ROADMAP.md](docs/ROADMAP.md) and the GitHub issues for what's next
+(a FreeBSD personality is the first big milestone).
+
+## Quick start
+
+Requirements: Docker (or Rancher Desktop / Podman) for building. QEMU on the
+host gives fast boots; otherwise QEMU inside the container (TCG) also works.
+
+```sh
+make docker-build          # builds out/{kernel/vmlinuz,nucleus.cpio.gz,store.img}
+make run                   # boots Cymira on the host QEMU (HVF on macOS, KVM on Linux)
+# or, with no host QEMU:
+make docker-run            # boots inside the container (TCG; slow but portable)
+
+tests/boot.py              # automated boot + acceptance checks
+```
+
+To exit QEMU, press `Ctrl-a x`. To build the other architecture, use
+`make docker-build PLATFORM=linux/amd64` (or `linux/arm64`). The nucleus
+always matches the container's architecture.
+
+## Inside Cymira
+
+```sh
+cym ls                     # personalities and their state
+cym exec alpine uname -a   # run something in a specific personality
+cym which apk              # which personality provides a command
+ls /run/cymira/bin         # commands reachable from other personalities
+```
+
+`/home` is the same directory in every personality. Commands that the current
+personality doesn't have resolve through `/run/cymira/bin` (last on `PATH`) to
+whichever personality provides them. stdio, the TTY, window size, signals,
+the working directory and the exit status all carry across.
+
+## Layout
+
+| Path | What it is |
+|------|------------|
+| `src/cym/cym.c` | `cym`: guest agent, port broker, client, trampoline (one static binary) |
+| `nucleus/rootfs/` | nucleus overlay: inittab, `rc.nucleus`, `cymd` supervisor, console session |
+| `guest-boot/init` | tiny early-boot initramfs shared by Linux guest personalities |
+| `personalities/<name>/` | personality descriptor + build script + rootfs overlay |
+| `scripts/` | build scripts (run inside the container) and `run.sh` |
+| `tests/` | `boot.py` boot/acceptance harness |
+| `docs/` | architecture and roadmap |
+| `Dockerfile` | multi-arch (arm64/x86_64) build + run environment |
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design, and
+[AGENTS.md](AGENTS.md) if you are an AI agent or contributor working here.

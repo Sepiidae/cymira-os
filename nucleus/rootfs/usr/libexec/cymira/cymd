@@ -1,0 +1,91 @@
+#!/bin/sh
+# cymd - personality supervisor. Boots every personality in the store, waits
+# for its agent to answer over vsock, then publishes its commands as routes.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+. /etc/cymira/nucleus.conf
+RUN=/run/cymira
+ARCH=$(uname -m)
+
+if [ -e /dev/kvm ]; then ACCEL=kvm; CPU=host; else ACCEL=tcg; CPU=max; fi
+case "$ARCH" in
+  aarch64) QEMU=qemu-system-aarch64; MACHINE=virt; CONSOLE=ttyAMA0 ;;
+  x86_64)  QEMU=qemu-system-x86_64;  MACHINE=q35;  CONSOLE=ttyS0 ;;
+esac
+[ "$ACCEL" = tcg ] && [ "$ARCH" = x86_64 ] && CPU=max
+
+log() { echo "cymd: $*" > /dev/kmsg; echo "$(date +%T) $*" >> $RUN/cymd.log; }
+
+publish_routes() { # NAME PRIORITY
+  name=$1 prio=$2
+  CYM_NOPTY=1 cym exec "$name" sh -c \
+    'for d in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do [ -d $d ] && ls -1 $d; done' \
+    2>/dev/null | sort -u | while read -r c; do
+      case "$c" in ''|*/*|.*|cym) continue ;; esac
+      r=$RUN/routes/$c
+      if [ -f "$r" ]; then
+        owner=$(cat "$r"); [ "$owner" = "$name" ] && continue
+        oprio=$(cat "$RUN/personalities/$owner/priority" 2>/dev/null || echo 99)
+        [ "$prio" -ge "$oprio" ] && continue
+      fi
+      echo "$name" > "$r"
+      ln -sf /usr/bin/cym "$RUN/bin/$c"
+    done
+  log "$name: published $(grep -lx "$name" $RUN/routes/* 2>/dev/null | wc -l) commands"
+}
+
+supervise() { # DIR
+  dir=$1
+  NAME= TYPE=linux-vm DISK=rootfs.img MEM=512 CPUS=1 CID= PRIORITY=50 EXTRA_ARGS=
+  . "$dir/personality.conf"
+  P=$RUN/personalities/$NAME
+  mkdir -p "$P"
+  echo "vsock:$CID:5555" > "$P/addr"
+  echo "$PRIORITY" > "$P/priority"
+  echo "$TYPE" > "$P/type"
+  while :; do
+    echo booting > "$P/state"
+    log "$NAME: booting ($TYPE, $ACCEL, ${MEM}M)"
+    (
+      # readiness probe: the agent answers once the personality is up
+      i=0
+      while [ $i -lt 600 ]; do
+        if CYM_NOPTY=1 cym exec "$NAME" true 2>/dev/null; then
+          echo up > "$P/state"; log "$NAME: up after ${i}s"
+          publish_routes "$NAME" "$PRIORITY"
+          exit 0
+        fi
+        sleep 1; i=$((i+1))
+      done
+      log "$NAME: agent never answered"
+    ) &
+    case "$TYPE" in
+      linux-vm)
+        $QEMU -name "$NAME" -nodefaults -M $MACHINE -accel $ACCEL -cpu $CPU \
+          -m "$MEM" -smp "$CPUS" -display none -no-reboot \
+          -kernel "$STORE/kernel/vmlinuz" -initrd "$STORE/kernel/guest-boot.cpio.gz" \
+          -append "console=$CONSOLE quiet cymira.root=/dev/vda" \
+          -drive file="$dir/$DISK",if=virtio,format=raw,cache=writeback \
+          -device vhost-vsock-pci,guest-cid=$CID \
+          -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
+          -fsdev local,id=home,path="$STORE/home",security_model=passthrough \
+          -device virtio-9p-pci,fsdev=home,mount_tag=cymhome \
+          -fsdev local,id=run,path=$RUN,security_model=passthrough,readonly=on \
+          -device virtio-9p-pci,fsdev=run,mount_tag=cymrun \
+          -device virtio-rng-pci \
+          -serial file:"$P/console.log" \
+          -monitor unix:"$P/monitor.sock",server,nowait \
+          $EXTRA_ARGS > "$P/qemu.log" 2>&1
+        ;;
+      *) log "$NAME: unsupported type $TYPE"; echo unsupported > "$P/state"; return ;;
+    esac
+    echo stopped > "$P/state"
+    log "$NAME: stopped (rc=$?), restarting in 5s"
+    sleep 5
+  done
+}
+
+for conf in "$STORE"/personalities/*/personality.conf; do
+  [ -f "$conf" ] || continue
+  supervise "$(dirname "$conf")" &
+done
+wait

@@ -1,0 +1,7 @@
+#!/bin/sh
+# Ask every personality to power off cleanly, then unmount the store.
+for m in /run/cymira/personalities/*/monitor.sock; do
+  [ -S "$m" ] && echo system_powerdown | socat - UNIX-CONNECT:"$m" >/dev/null 2>&1
+done
+sleep 3
+umount -r /cymira 2>/dev/null

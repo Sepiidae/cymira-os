@@ -1,0 +1,33 @@
+#!/bin/sh
+# Host-independent test of cym agent/portd/exec/trampoline over unix + TCP.
+# Run inside the build container:  docker run --rm -v $PWD:/src cymira-os tests/smoke-cym.sh
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+T=$(mktemp -d)
+CYM=$T/cym
+gcc -Wall -Wextra -Werror -Os -static -o "$CYM" "$ROOT/src/cym/cym.c" || exit 1
+export CYMIRA_RUN=$T/run CYM_NOPTY=1
+mkdir -p $CYMIRA_RUN/personalities/demo $CYMIRA_RUN/routes
+echo tcp:127.0.0.1:15555 > $CYMIRA_RUN/personalities/demo/addr
+echo up > $CYMIRA_RUN/personalities/demo/state
+echo demo > $CYMIRA_RUN/routes/uname
+$CYM agent -v 0 -t 15555 2>/dev/null & A=$!
+$CYM portd -v 0 2>/dev/null & P=$!
+trap 'kill $A $P 2>/dev/null; rm -rf $T' EXIT
+sleep 1
+fail=0
+check() { # desc expected actual
+  if [ "$2" = "$3" ]; then echo "[PASS] $1"; else echo "[FAIL] $1: expected '$2' got '$3'"; fail=1; fi
+}
+check "ls"            "demo             up         tcp:127.0.0.1:15555" "$($CYM ls)"
+check "stdout"        "out" "$($CYM exec demo -- sh -c 'echo out; echo err >&2' 2>/dev/null)"
+check "stderr"        "err" "$($CYM exec demo -- sh -c 'echo out; echo err >&2' 2>&1 >/dev/null)"
+$CYM exec demo sh -c 'exit 7'; check "exit status" 7 $?
+check "stdin"         "HELLO" "$(echo hello | $CYM exec demo tr a-z A-Z)"
+check "cwd"           "$T" "$(cd $T && $CYM exec demo pwd)"
+ln -s "$CYM" "$T/uname"
+check "trampoline"    "$(uname -m)" "$($T/uname -m)"
+$CYM exec nope true 2>/dev/null; check "unknown personality" 127 $?
+$CYM exec demo sh -c 'kill -TERM $$'; check "signal exit" 143 $?
+head -c 3000000 /dev/urandom > $T/big
+$CYM exec demo cat < $T/big | cmp -s - $T/big; check "3MB round trip" 0 $?
+exit $fail

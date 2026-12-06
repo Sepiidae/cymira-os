@@ -1,0 +1,29 @@
+#!/bin/busybox sh
+# Cymira guest early boot: load disk/fs drivers, mount root, switch_root.
+# Kernel cmdline: cymira.root=/dev/vda (default) cymira.rootfstype=ext4
+/bin/busybox --install -s /bin
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+
+while read -r m; do insmod "$m" 2>/dev/null; done < /modules.order
+
+root=/dev/vda fstype=ext4
+for arg in $(cat /proc/cmdline); do
+  case "$arg" in
+    cymira.root=*) root=${arg#*=} ;;
+    cymira.rootfstype=*) fstype=${arg#*=} ;;
+    cymira.debug) set -x ;;
+  esac
+done
+
+i=0
+while [ ! -b "$root" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+if ! mount -t "$fstype" -o rw "$root" /newroot; then
+  echo "cymira guest-boot: cannot mount $root; dropping to shell" >&2
+  exec sh
+fi
+mount --move /dev /newroot/dev 2>/dev/null || umount /dev
+umount /sys /proc
+exec switch_root /newroot /sbin/init

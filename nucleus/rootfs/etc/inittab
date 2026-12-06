@@ -1,0 +1,8 @@
+# Cymira nucleus. The only long-lived services are the port broker and the
+# personality supervisor; everything else lives inside personalities.
+::sysinit:/etc/cymira/rc.nucleus
+::respawn:/usr/bin/cym portd
+::respawn:/usr/libexec/cymira/cymd
+::respawn:/usr/libexec/cymira/session
+::ctrlaltdel:/sbin/reboot
+::shutdown:/usr/libexec/cymira/shutdown
