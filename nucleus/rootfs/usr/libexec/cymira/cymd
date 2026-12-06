@@ -44,6 +44,36 @@ route_names() {
 # (CYMIRA_DIRECT), bypassing portd, which holds on-demand sessions until "up".
 probe_env() { CYMIRA_DIRECT=$(cat "$P/addr") env "$@"; }
 
+# admit NAME : once a personality answers, give it a fresh token (so its
+# relay can vouch for local users to portd) and create the machine's users.
+# Both go over the direct, root-only nucleus -> agent channel.
+admit() {
+  case "$TYPE" in windows-vm) return ;; esac
+  # Agents that are built natively (FreeBSD) are upgraded by the nucleus over
+  # its root channel, so a nucleus upgrade reaches them without reimaging.
+  if [ "$TYPE" = bsd-vm ] &&
+     ! probe_env CYM_NOPTY=1 cym exec "$1" cmp -s /run/cymira/lib/cym.c /usr/local/src/cym/cym.c </dev/null 2>/dev/null; then
+    log "$1: upgrading agent"
+    probe_env CYM_NOPTY=1 cym exec "$1" sh -c 'cp /run/cymira/lib/cym.c /usr/local/src/cym/cym-new.c &&
+      cc -O2 -o /usr/bin/cym.new /usr/local/src/cym/cym-new.c &&
+      mv /usr/bin/cym.new /usr/bin/cym && mv /usr/local/src/cym/cym-new.c /usr/local/src/cym/cym.c &&
+      daemon -f sh -c "sleep 1; service cymira restart"' </dev/null >> "$P/console.log" 2>&1 ||
+      log "$1: agent upgrade failed"
+    sleep 3
+    j=0
+    until probe_env CYM_NOPTY=1 cym exec "$1" true </dev/null >/dev/null 2>&1 || [ $j -ge 30 ]; do
+      sleep 1; j=$((j+1))
+    done
+  fi
+  tok=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+  ( umask 077; echo "$tok" > /run/cymira-priv/tokens/$1 )
+  printf '%s\n%s\n' "$1" "$tok" |
+    probe_env CYM_NOPTY=1 cym exec "$1" sh -c 'umask 077; cat > /run/cymira-token' 2>/dev/null ||
+    log "$1: could not deliver token"
+  probe_env CYM_NOPTY=1 cym exec "$1" sh /run/cymira/lib/users-sync.sh </dev/null >/dev/null 2>&1 ||
+    log "$1: users sync failed"
+}
+
 publish_routes() { # NAME PRIORITY
   name=$1 prio=$2
   route_names "$name" | sort -u | while read -r c; do
@@ -149,6 +179,7 @@ supervise_container() { # DIR
       i=0
       while [ $i -lt 600 ]; do
         if probe_env CYM_NOPTY=1 cym exec "$NAME" true </dev/null >/dev/null 2>&1; then
+          admit "$NAME"
           echo up > "$P/state"; log "$NAME: up after ${i}s"
           publish_routes "$NAME" "$PRIORITY"
           exit 0
@@ -230,6 +261,7 @@ supervise() { # DIR
       while [ $i -lt 1800 ]; do
         # shellcheck disable=SC2086
         if probe_env CYM_NOPTY=1 cym exec "$NAME" $PROBE </dev/null >/dev/null 2>&1; then
+          admit "$NAME"
           echo up > "$P/state"; log "$NAME: up after ${i}s"
           publish_routes "$NAME" "$PRIORITY"
           exit 0

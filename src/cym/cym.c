@@ -68,6 +68,8 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/un.h>
+#include <pwd.h>
+#include <grp.h>
 #ifdef __linux__
 #include <linux/vm_sockets.h>
 #endif
@@ -76,6 +78,10 @@
 #define CYM_DEFAULT_PORT 5555
 #define CYM_PORTD_PORT 5554
 #define CYM_ROUTE_MAGIC "CYMR"
+#define CYM_AUTH_MAGIC "CYMA"   /* relay -> portd: str personality, str token, str user */
+#define CYM_USER_MAGIC "CYMU"   /* portd -> agent: str user (verified identity) */
+#define CYM_RELAY_PATH "/run/cymira-relay.sock"  /* guest-local, per personality */
+#define CYM_TOKEN_PATH "/run/cymira-token"       /* guest-local, root-only */
 #define FLAG_PTY 1u
 #define MAX_STR (1u << 20)
 #define MAX_ITEMS 4096
@@ -281,12 +287,14 @@ static const char *fwd_env[] = {"TERM", "LANG", "LC_ALL", "USER", "LOGNAME", "HO
  * socket, vsock to the nucleus (CID 2), then TCP to the slirp gateway (guests
  * without vsock, e.g. FreeBSD). Inside a guest the unix socket is visible over
  * 9p but not connectable, hence the chain. */
-static int connect_portd(const char **used) {
-	static char cand[4][600];
+static int connect_portd_ex(const char **used, int via_relay) {
+	static char cand[5][600];
 	const char *e = getenv("CYMIRA_PORTD");
 	int n = 0;
 	if (e && *e) snprintf(cand[n++], sizeof cand[0], "%s", e);
 	else {
+		/* Inside a personality, the local agent relays and vouches for us. */
+		if (via_relay) snprintf(cand[n++], sizeof cand[0], "unix:%s", CYM_RELAY_PATH);
 		snprintf(cand[n++], sizeof cand[0], "unix:%s/portd.sock", run_dir());
 		snprintf(cand[n++], sizeof cand[0], "vsock:2:%d", CYM_PORTD_PORT);
 		snprintf(cand[n++], sizeof cand[0], "tcp:10.0.2.2:%d", CYM_PORTD_PORT);
@@ -298,6 +306,7 @@ static int connect_portd(const char **used) {
 	}
 	return -1;
 }
+static int connect_portd(const char **used) { return connect_portd_ex(used, 1); }
 
 static int client_exec(const char *personality, int argc, char **argv) {
 	const char *pa = "", *direct = getenv("CYMIRA_DIRECT");
@@ -414,7 +423,14 @@ static int client_exec(const char *personality, int argc, char **argv) {
 
 static void agent_session(int conn) {
 	unsigned char hdr[20];
-	if (read_all(conn, hdr, sizeof hdr) < 0 || memcmp(hdr, CYM_MAGIC, 4)) _exit(1);
+	/* portd prefixes the caller's verified identity. Without it the request
+	 * came straight from the nucleus (probes, shutdown): run as root. */
+	char *user = NULL;
+	if (read_all(conn, hdr, 4) < 0) _exit(1);
+	if (!memcmp(hdr, CYM_USER_MAGIC, 4)) {
+		if (!(user = recv_str(conn)) || read_all(conn, hdr, 4) < 0) _exit(1);
+	}
+	if (memcmp(hdr, CYM_MAGIC, 4) || read_all(conn, hdr + 4, sizeof hdr - 4) < 0) _exit(1);
 	uint32_t flags = get32(hdr + 4);
 	struct winsize ws = {get16(hdr + 8), get16(hdr + 10), 0, 0};
 	uint32_t nargs = get32(hdr + 12), nenv = get32(hdr + 16);
@@ -456,6 +472,21 @@ static void agent_session(int conn) {
 		}
 		for (uint32_t i = 0; i < nenv; i++) putenv(envs[i]);
 		if (!getenv("PATH")) setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
+		if (user && strcmp(user, "root") != 0) {
+			struct passwd *pw = getpwnam(user);
+			if (!pw) {
+				fprintf(stderr, "cym: user '%s' does not exist here (cym useradd?)\n", user);
+				_exit(126);
+			}
+			if (initgroups(pw->pw_name, pw->pw_gid) < 0 || setgid(pw->pw_gid) < 0 ||
+			    setuid(pw->pw_uid) < 0 || setuid(0) == 0) {
+				fprintf(stderr, "cym: cannot become '%s'\n", user);
+				_exit(126);
+			}
+			setenv("HOME", pw->pw_dir, 1);
+			setenv("USER", pw->pw_name, 1);
+			setenv("LOGNAME", pw->pw_name, 1);
+		}
 		if (chdir(cwd) < 0 && chdir(getenv("HOME") ? getenv("HOME") : "/") < 0) (void)chdir("/");
 		signal(SIGPIPE, SIG_DFL);
 		execvp(args[0], args);
@@ -579,16 +610,25 @@ static int listen_unix(const char *path);
 static struct in_addr agent_allow[8];
 static int agent_nallow;
 
-static int peer_is_root(int fd) {
+/* Kernel-verified uid of a unix-socket peer, or -1. */
+static long peer_uid(int fd) {
 #if defined(SO_PEERCRED)
 	struct ucred uc;
 	socklen_t l = sizeof uc;
-	return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &uc, &l) == 0 && uc.uid == 0;
+	if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &uc, &l) == 0) return (long)uc.uid;
 #else
 	uid_t u;
 	gid_t g;
-	return getpeereid(fd, &u, &g) == 0 && u == 0;
+	if (getpeereid(fd, &u, &g) == 0) return (long)u;
 #endif
+	return -1;
+}
+
+static int peer_is_root(int fd) { return peer_uid(fd) == 0; }
+
+static void uid_name(long uid, char *buf, size_t cap) {
+	struct passwd *pw = uid >= 0 ? getpwuid((uid_t)uid) : NULL;
+	snprintf(buf, cap, "%s", pw ? pw->pw_name : "nobody");
 }
 
 static int agent_peer_ok(int fd) {
@@ -611,23 +651,58 @@ static int agent_peer_ok(int fd) {
 	}
 }
 
+static int connect_portd_ex(const char **used, int via_relay);
+static void splice_fds(int a, int b);
+
+/* Relay: a client inside this personality connects to the agent's local unix
+ * socket; the kernel tells us its uid; we vouch for it to portd with this
+ * personality's token (delivered by the nucleus, root-only). */
+static void relay_session(int c) {
+	char user[256], tok[512] = "", name[512] = "", *nl;
+	uid_name(peer_uid(c), user, sizeof user);
+	int fd = open(CYM_TOKEN_PATH, O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		ssize_t r = read(fd, tok, sizeof tok - 1);
+		close(fd);
+		tok[r > 0 ? r : 0] = 0;
+	}
+	/* token file: "NAME\nTOKEN\n" */
+	if ((nl = strchr(tok, '\n'))) {
+		*nl = 0;
+		snprintf(name, sizeof name, "%s", tok);
+		memmove(tok, nl + 1, strlen(nl + 1) + 1);
+		tok[strcspn(tok, "\r\n")] = 0;
+	}
+	const char *used;
+	int p = connect_portd_ex(&used, 0);
+	if (p < 0) _exit(1);
+	/* Always authenticate: without a valid token portd treats the caller as
+	 * "nobody" (never as the relay's own uid, which is root). */
+	if (write_all(p, CYM_AUTH_MAGIC, 4) < 0 || send_str(p, name) < 0 || send_str(p, tok) < 0 ||
+	    send_str(p, user) < 0)
+		_exit(1);
+	splice_fds(c, p);
+	_exit(0);
+}
+
 __attribute__((noreturn)) static int agent_main(int argc, char **argv) {
 	unsigned vport = CYM_DEFAULT_PORT, tport = 0;
-	const char *upath = NULL;
+	const char *upath = NULL, *rpath = CYM_RELAY_PATH;
 	int opt;
-	while ((opt = getopt(argc, argv, "v:t:u:a:")) != -1) {
-		if (opt == 'v') vport = (unsigned)atoi(optarg);
+	while ((opt = getopt(argc, argv, "v:t:u:a:r:")) != -1) {
+		if (opt == 'r') rpath = strcmp(optarg, "none") ? optarg : NULL;
+		else if (opt == 'v') vport = (unsigned)atoi(optarg);
 		else if (opt == 't') tport = (unsigned)atoi(optarg);
 		else if (opt == 'u') upath = optarg;
 		else if (opt == 'a' && agent_nallow < 8 && inet_pton(AF_INET, optarg, &agent_allow[agent_nallow]) == 1)
 			agent_nallow++;
-		else die("usage: cym agent [-v VSOCK_PORT|0] [-t TCP_PORT] [-u UNIX_PATH] [-a ALLOWED_TCP_PEER]...");
+		else die("usage: cym agent [-v VSOCK_PORT|0] [-t TCP_PORT] [-u UNIX_PATH] [-a ALLOWED_TCP_PEER]... [-r RELAY_PATH|none]");
 	}
 	if (agent_nallow == 0) {
 		inet_pton(AF_INET, "10.0.2.2", &agent_allow[0]);
 		agent_nallow = 1;
 	}
-	int lfd[3] = {-1, -1, -1}, n = 0;
+	int lfd[4] = {-1, -1, -1, -1}, n = 0, relay_fd = -1;
 	if (vport) {
 		lfd[n] = listen_vsock(vport);
 		if (lfd[n] >= 0) n++;
@@ -647,7 +722,16 @@ __attribute__((noreturn)) static int agent_main(int argc, char **argv) {
 		} else fprintf(stderr, "cym agent: unix:%s unavailable: %s\n", upath, strerror(errno));
 	}
 	if (!n) die("agent: no listeners");
-	fprintf(stderr, "cym agent: ready (vsock:%u tcp:%u unix:%s)\n", vport, tport, upath ? upath : "-");
+	/* Local relay for clients inside this personality (any user may connect;
+	 * identity comes from the kernel, not from the client). */
+	if (rpath) {
+		if ((relay_fd = listen_unix(rpath)) >= 0) {
+			chmod(rpath, 0666);
+			lfd[n++] = relay_fd;
+		} else fprintf(stderr, "cym agent: relay %s unavailable: %s\n", rpath, strerror(errno));
+	}
+	fprintf(stderr, "cym agent: ready (vsock:%u tcp:%u unix:%s relay:%s)\n", vport, tport,
+	        upath ? upath : "-", relay_fd >= 0 ? rpath : "-");
 
 	struct sigaction sa = {0};
 	sa.sa_handler = SIG_IGN;
@@ -656,20 +740,22 @@ __attribute__((noreturn)) static int agent_main(int argc, char **argv) {
 	signal(SIGPIPE, SIG_IGN);
 
 	for (;;) {
-		struct pollfd p[3];
+		struct pollfd p[4];
 		for (int i = 0; i < n; i++) p[i] = (struct pollfd){lfd[i], POLLIN, 0};
 		if (poll(p, (nfds_t)n, -1) < 0) continue;
 		for (int i = 0; i < n; i++) {
 			if (!(p[i].revents & POLLIN)) continue;
 			int c = accept4(lfd[i], NULL, NULL, SOCK_CLOEXEC);
 			if (c < 0) continue;
-			if (!agent_peer_ok(c)) {
+			int relay = lfd[i] == relay_fd;
+			if (!relay && !agent_peer_ok(c)) {
 				close(c);
 				continue;
 			}
 			pid_t pid = fork();
 			if (pid == 0) {
 				for (int j = 0; j < n; j++) close(lfd[j]);
+				if (relay) relay_session(c);
 				agent_session(c);
 			}
 			close(c);
@@ -730,17 +816,54 @@ static int ondemand_wait(int c, const char *name) {
 	return -1;
 }
 
+static int valid_username(const char *u) {
+	if (!*u || strlen(u) > 64 || *u == '-') return 0;
+	for (; *u; u++)
+		if (!(*u == '_' || *u == '-' || *u == '.' || (*u >= '0' && *u <= '9') ||
+		      (*u >= 'a' && *u <= 'z') || (*u >= 'A' && *u <= 'Z')))
+			return 0;
+	return 1;
+}
+
+/* Is TOKEN the current token of personality NAME? Tokens live in the
+ * nucleus only (/run/cymira-priv, never shared with guests). */
+static int token_ok(const char *name, const char *tok) {
+	char path[512], want[512];
+	if (!*name || strchr(name, '/') || name[0] == '.' || !*tok) return 0;
+	snprintf(path, sizeof path, "/run/cymira-priv/tokens/%s", name);
+	if (read_file(path, want, sizeof want) < 0 || !*want) return 0;
+	size_t a = strlen(want), b = strlen(tok);
+	unsigned char d = (unsigned char)(a != b);
+	for (size_t i = 0; i < a && i < b; i++) d |= (unsigned char)(want[i] ^ tok[i]);
+	return d == 0;
+}
+
 static void portd_session(int c) {
 	unsigned char m[4];
-	char addr[256];
+	char addr[256], who[256] = "nobody";
 	unsigned char fail = 1, ok = 0;
-	if (read_all(c, m, 4) < 0 || memcmp(m, CYM_ROUTE_MAGIC, 4)) _exit(1);
+	if (read_all(c, m, 4) < 0) _exit(1);
+	/* Identity. A personality's relay vouches with its token; a nucleus-local
+	 * unix client is known by its kernel uid; anyone else is "nobody". */
+	if (!memcmp(m, CYM_AUTH_MAGIC, 4)) {
+		char *pn = recv_str(c), *tk = recv_str(c), *us = recv_str(c);
+		if (!pn || !tk || !us) _exit(1);
+		if (token_ok(pn, tk) && valid_username(us)) snprintf(who, sizeof who, "%s", us);
+		if (read_all(c, m, 4) < 0) _exit(1);
+	} else {
+		struct sockaddr_storage ss;
+		socklen_t l = sizeof ss;
+		if (getsockname(c, (struct sockaddr *)&ss, &l) == 0 && ss.ss_family == AF_UNIX)
+			uid_name(peer_uid(c), who, sizeof who);
+	}
+	if (memcmp(m, CYM_ROUTE_MAGIC, 4)) _exit(1);
 	char *name = recv_str(c);
 	if (!name || !*name || strchr(name, '/') || name[0] == '.') { write_all(c, &fail, 1); _exit(1); }
 	if (lookup_personality(name, addr, sizeof addr) < 0) { write_all(c, &fail, 1); _exit(1); }
 	if (ondemand_wait(c, name) < 0) { write_all(c, &fail, 1); _exit(1); }
 	int t = connect_addr(addr);
 	if (t < 0) { write_all(c, &fail, 1); _exit(1); }
+	if (write_all(t, CYM_USER_MAGIC, 4) < 0 || send_str(t, who) < 0) { write_all(c, &fail, 1); _exit(1); }
 	write_all(c, &ok, 1);
 	splice_fds(c, t);
 	_exit(0);
@@ -843,7 +966,8 @@ static void usage(void) {
 	      "       cym which CMD\n"
 	      "       cym ls\n"
 	      "       cym ps [-a]                (every process on the machine)\n"
-	      "       cym kill [-SIG] GPID...\n",
+	      "       cym kill [-SIG] GPID...\n"
+	      "       cym useradd NAME [GECOS]   (a user on every personality)\n",
 	      stderr);
 	exit(2);
 }
@@ -861,6 +985,14 @@ int main(int argc, char **argv) {
 	if (!strcmp(argv[1], "agent")) return agent_main(argc - 1, argv + 1);
 	if (!strcmp(argv[1], "portd")) return portd_main(argc - 1, argv + 1);
 	if (!strcmp(argv[1], "ls")) return cmd_ls();
+	if (!strcmp(argv[1], "useradd")) {
+		/* Users are machine-wide: the nucleus creates them everywhere. */
+		char **nargv = calloc((size_t)argc + 1, sizeof *nargv);
+		if (!nargv) die("out of memory");
+		nargv[0] = "/usr/libexec/cymira/useradd";
+		for (int i = 2; i < argc; i++) nargv[i - 1] = argv[i];
+		return client_exec("nucleus", argc - 1, nargv);
+	}
 	if (!strcmp(argv[1], "ps") || !strcmp(argv[1], "kill")) {
 		/* Merged process view across personalities: a POSIX sh tool the
 		 * nucleus distributes, so it is identical in every personality. */

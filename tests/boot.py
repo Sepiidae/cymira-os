@@ -141,6 +141,21 @@ MERGED_CHECKS = [
      r"rc=143", "cym kill: terminate a FreeBSD process from Alpine by global PID"),
 ]
 
+# Unified users (#6): one user, same UID everywhere, identity enforced.
+USER_CHECKS = [
+    ("cym useradd alice >/dev/null 2>&1; id -u alice", r"^\d{4}$", "users: cym useradd creates a machine-wide user"),
+    ("su alice -c 'id -u; cym exec freebsd id -u; cym exec ubuntu id -u' | sort -u | wc -l", r"^1$",
+     "users: same UID in Alpine, FreeBSD and Ubuntu"),
+    ("su alice -c 'cym exec freebsd id -un; cym exec ubuntu id -un' | tr '\\n' ' '", r"^alice alice ?$",
+     "users: commands in other OSes run as the calling user"),
+    ("su alice -c 'echo hi > /home/alice/f'; cym exec freebsd stat -f %Su /home/alice/f", r"^alice$",
+     "users: file ownership consistent across OSes"),
+    ("su alice -c 'CYMIRA_PORTD=vsock:2:5554 cym exec freebsd id -un' 2>&1", r"^nobody$",
+     "users: bypassing the relay gives no identity (nobody)"),
+    ("su alice -c 'cym exec nucleus true' 2>/dev/null; echo rc=$?", r"rc=126",
+     "users: only root may operate the nucleus"),
+]
+
 
 def wait_up(c, name, limit=900):
     st = c.run(f"i=0; while [ \"$(cat /run/cymira/personalities/{name}/state)\" != up ] && [ $i -lt {limit} ]; do sleep 2; i=$((i+2)); done; cat /run/cymira/personalities/{name}/state", timeout=limit + 60)
@@ -214,6 +229,7 @@ def main():
                 print("[SKIP] ubuntu personality not built")
             if up == {"freebsd", "ubuntu"}:
                 failed += run_checks(c, MERGED_CHECKS)
+                failed += run_checks(c, USER_CHECKS)
     except (TimeoutError, EOFError) as e:
         print(f"[FAIL] {e}")
         failed += 1

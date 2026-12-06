@@ -10,6 +10,10 @@ mkdir -p $CYMIRA_RUN/personalities/demo $CYMIRA_RUN/routes
 echo tcp:127.0.0.1:15555 > $CYMIRA_RUN/personalities/demo/addr
 echo up > $CYMIRA_RUN/personalities/demo/state
 echo demo > $CYMIRA_RUN/routes/uname
+# The personality token, as cymd would deliver it (see "identity" below).
+mkdir -p /run/cymira-priv/tokens
+printf 'demo\nsecret-token\n' > /run/cymira-token; chmod 600 /run/cymira-token
+echo secret-token > /run/cymira-priv/tokens/demo
 $CYM agent -v 0 -t 15555 -a 127.0.0.1 2>/dev/null & A=$!
 $CYM portd -v 0 -t 15554 2>/dev/null & P=$!
 trap 'kill $A $P 2>/dev/null; rm -rf $T' EXIT
@@ -33,11 +37,20 @@ $CYM exec demo cat < $T/big | cmp -s - $T/big; check "3MB round trip" 0 $?
 check "portd over tcp" "viatcp" "$(CYMIRA_PORTD=tcp:127.0.0.1:15554 $CYM exec demo echo viatcp)"
 # Security: an agent only serves the nucleus. With the default allow-list
 # (10.0.2.2, the QEMU host alias), a local peer must be refused.
-$CYM agent -v 0 -t 15557 2>/dev/null & L=$!
+$CYM agent -v 0 -t 15557 -r none 2>/dev/null & L=$!
 sleep 0.5
 out=$(CYMIRA_DIRECT=tcp:127.0.0.1:15557 $CYM exec any echo ran 2>/dev/null); rc=$?
 check "agent refuses non-nucleus peer" "refused" "$([ "$rc" -ne 0 ] && [ -z "$out" ] && echo refused)"
 kill $L 2>/dev/null
+# Identity: the agent's local relay vouches for its caller (kernel uid) with
+# the personality token; portd passes the identity on; the agent drops to it.
+id alice >/dev/null 2>&1 || adduser -D alice 2>/dev/null
+chmod 755 $T $CYM
+check "identity: root via relay" "root" "$($CYM exec demo id -un)"
+check "identity: user via relay" "alice" "$(su alice -s /bin/sh -c "CYMIRA_RUN=$CYMIRA_RUN CYM_NOPTY=1 $CYM exec demo id -un" 2>&1)"
+check "identity: forged token -> nobody" "nobody" "$(echo bad > /run/cymira-priv/tokens/demo; su alice -s /bin/sh -c "CYMIRA_RUN=$CYMIRA_RUN CYM_NOPTY=1 $CYM exec demo id -un" 2>&1; echo secret-token > /run/cymira-priv/tokens/demo)"
+rm -f /run/cymira-token
+check "identity: no token -> nobody" "nobody" "$($CYM exec demo id -un)"
 check "direct to agent" "direct" "$(CYMIRA_DIRECT=tcp:127.0.0.1:15555 $CYM exec any echo direct)"
 # On-demand: portd wakes the supervisor through the FIFO and holds the client
 # until state is "up" (a stand-in for cymd does the boot here).

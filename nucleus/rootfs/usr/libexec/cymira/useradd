@@ -1,0 +1,28 @@
+#!/bin/sh
+# cym useradd NAME [GECOS]: create a user on the whole machine. Same UID in
+# every personality, home in the shared /home. Runs in the nucleus as root.
+set -e
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+DB=/cymira/users.db
+name=$1 gecos=${2:-$1}
+case "$name" in
+  ''|-*|*[!a-z0-9_-]*) echo "useradd: invalid name '$name' (use a-z 0-9 _ -)" >&2; exit 2 ;;
+esac
+touch "$DB"
+if grep -q "^$name:" "$DB"; then echo "useradd: $name already exists" >&2; exit 1; fi
+uid=$(awk -F: 'BEGIN{m=999} $2>m{m=$2} END{print m+1}' "$DB")
+echo "$name:$uid:$uid:$gecos" >> "$DB"
+sync
+cp "$DB" /run/cymira/users
+mkdir -p "/home/$name"
+chown "$uid:$uid" "/home/$name"
+chmod 750 "/home/$name"
+for P in /run/cymira/personalities/*/; do
+  p=$(basename "$P")
+  [ "$p" = nucleus ] && continue
+  [ "$(cat "$P/state" 2>/dev/null)" = up ] || continue
+  case "$(cat "$P/type")" in windows-vm) continue ;; esac
+  CYMIRA_DIRECT=$(cat "$P/addr") CYM_NOPTY=1 cym exec "$p" sh /run/cymira/lib/users-sync.sh </dev/null ||
+    echo "useradd: could not sync $p" >&2
+done
+echo "created $name (uid $uid) on every personality"

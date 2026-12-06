@@ -30,7 +30,7 @@ GitHub issues are the source of truth; this file is a summary.
 
 ## M2: deepen the illusion
 - [ ] Single network identity: nucleus bridge `cym0` + NAT instead of per-guest slirp
-- [ ] Unified users/UIDs across personalities; the agent runs commands as the calling user
+- [x] Unified users/UIDs (`cym useradd`); identity stamped by guest relays + per-personality tokens; agents drop privileges
 - [x] Merged process view: `cym ps` / `cym kill` with machine-global PIDs (CID*1000000+pid)
 - [ ] Seamless GUI: Wayland compositor in the primary personality + waypipe from the others
 - [ ] Persist personality changes (`apk add` survives reboot: done, because rootfs is a disk image) and snapshot/rollback via qcow2

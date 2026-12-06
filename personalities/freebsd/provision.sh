@@ -53,9 +53,9 @@ cymira_update() {
   src=/run/cymira/lib/cym.c
   [ -f $src ] || return 0
   cmp -s $src /usr/local/src/cym/cym.c && return 0
-  cp $src /usr/local/src/cym/cym.c.new &&
-    cc -O2 -Wall -o /usr/bin/cym.new /usr/local/src/cym/cym.c.new &&
-    mv /usr/bin/cym.new /usr/bin/cym && mv /usr/local/src/cym/cym.c.new /usr/local/src/cym/cym.c
+  cp $src /usr/local/src/cym/cym-new.c &&
+    cc -O2 -Wall -o /usr/bin/cym.new /usr/local/src/cym/cym-new.c &&
+    mv /usr/bin/cym.new /usr/bin/cym && mv /usr/local/src/cym/cym-new.c /usr/local/src/cym/cym.c
   return 0
 }
 command_args="-r -P ${pidfile} -o /var/log/cymira.log /usr/bin/env \

@@ -608,7 +608,16 @@ static DWORD WINAPI session_thread(LPVOID arg) {
 	pump_arg pa_out, pa_err;
 
 	InitializeCriticalSection(&s->send_lock);
-	if (sock_read_all(s->sock, hdr, sizeof hdr) < 0 || memcmp(hdr, CYM_MAGIC, 4)) goto done;
+	/* portd prefixes the caller's verified identity ("CYMU" str user). Windows
+	 * sessions run as LocalSystem for now; per-user sessions are #6. */
+	if (sock_read_all(s->sock, hdr, 4) < 0) goto done;
+	if (!memcmp(hdr, "CYMU", 4)) {
+		char *who = recv_str(s->sock);
+		if (!who) goto done;
+		free(who);
+		if (sock_read_all(s->sock, hdr, 4) < 0) goto done;
+	}
+	if (memcmp(hdr, CYM_MAGIC, 4) || sock_read_all(s->sock, hdr + 4, sizeof hdr - 4) < 0) goto done;
 	uint32_t flags = get32(hdr + 4);
 	uint16_t rows = get16(hdr + 8), cols = get16(hdr + 10);
 	nargs = get32(hdr + 12);

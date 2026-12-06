@@ -86,8 +86,36 @@ on every accepted connection with no shared secrets:
 | TCP | `10.0.2.2` (allow-list via `-a`) | QEMU's slirp host alias; hostforwarded connections arrive from it, and guest users can't originate from it |
 | unix (nucleus agent) | uid 0 (`SO_PEERCRED` / `getpeereid`) | kernel-verified credentials |
 
-Guest users still reach other personalities, but only through portd, which
-is where per-user identity and policy belong (#6, #10).
+### Users and identity
+
+Users are machine-wide. `cym useradd NAME` (root only) appends to
+`/cymira/users.db` in the store and creates `/home/NAME`. The distributed
+`users-sync.sh` then creates the user with the **same UID/GID** in every
+personality, using the native tool (busybox `adduser`, FreeBSD `pw`, shadow
+`useradd`). `cymd` re-syncs whenever a personality comes up.
+
+Identity is stamped by trusted parties, never asserted by clients, like a
+Mach kernel stamping the sender's credentials on a message:
+
+1. A client inside a personality connects to its **local relay**
+   (`/run/cymira-relay.sock`, served by that personality's agent). The relay
+   learns the caller's uid from the kernel (`SO_PEERCRED` / `getpeereid`).
+2. The relay authenticates to portd with the personality's **token**
+   (`CYMA` name, token, user). `cymd` creates a fresh token each time the
+   personality comes up and delivers it over the root-only nucleus→agent
+   channel to `/run/cymira-token` (mode 600). The nucleus keeps its copy in
+   `/run/cymira-priv`, which is not shared with guests.
+3. portd accepts the user only with a valid token. A nucleus-local unix
+   client is known by its kernel uid. **Anyone else is `nobody`.**
+4. portd prefixes the request with `CYMU user`, and the target agent runs the
+   command as that user (`initgroups`/`setgid`/`setuid`). Root in any
+   personality is root of the machine, so `cym exec nucleus ...` works for
+   root only.
+
+The nucleus also keeps agents current. It distributes `cym` and its source
+in `/run/cymira/lib`. Alpine copies the binary at boot, containers
+bind-mount it, and natively built agents (FreeBSD) are recompiled and
+restarted by `cymd` over the root channel when the source changed.
 
 ### Transport fallback
 
