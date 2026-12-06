@@ -6,6 +6,7 @@
 # personalities request via `cym exec nucleus ...`. Reached only through portd.
 ::respawn:/usr/bin/cym agent -v 0 -u /run/cymira/nucleus.sock -r none
 ::respawn:/usr/libexec/cymira/cymd
+::respawn:/usr/libexec/cymira/portroute
 ::respawn:/usr/libexec/cymira/session
 ::ctrlaltdel:/sbin/reboot
 ::shutdown:/usr/libexec/cymira/shutdown

@@ -1,0 +1,55 @@
+#!/bin/sh
+# portroute - one network identity for the machine. Every few seconds, ask
+# each personality which TCP ports it serves; route machine:PORT to it with a
+# QEMU hostfwd (added/removed live through the VM's monitor). Containers
+# listen in their host's network namespace, so they route via their host.
+# Registry: /run/cymira/ports/PORT -> personality.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+RUN=/run/cymira
+R=$RUN/ports
+mkdir -p $R
+INTERVAL=${PORTROUTE_INTERVAL:-5}
+
+# Ports the nucleus itself uses (portd, agent hostfwds) or the agents use.
+reserved() {
+  [ "$1" -eq 5554 ] || [ "$1" -eq 5555 ] && return 0
+  [ "$1" -ge 5600 ] && [ "$1" -le 5699 ] && return 0
+  [ "$1" -ge 6000 ] && [ "$1" -le 6099 ] && return 0
+  return 1
+}
+mon() { echo "$2" | socat - UNIX-CONNECT:"$RUN/personalities/$1/monitor.sock" >/dev/null 2>&1; }
+log() { echo "$(date +%T) portroute: $*" >> $RUN/cymd.log; }
+
+while :; do
+  [ -e $RUN/shutting-down ] && exit 0
+  want=$(mktemp)
+  for P in $RUN/personalities/*/; do
+    name=$(basename "$P")
+    [ "$(cat "$P/state" 2>/dev/null)" = up ] || continue
+    case "$(cat "$P/type" 2>/dev/null)" in linux-vm|bsd-vm) ;; *) continue ;; esac
+    [ -S "$P/monitor.sock" ] || continue
+    CYMIRA_DIRECT=$(cat "$P/addr") CYM_NOPTY=1 cym exec "$name" sh /run/cymira/lib/ports.sh \
+      </dev/null 2>/dev/null | while read -r port; do
+        case "$port" in ''|*[!0-9]*) continue ;; esac
+        reserved "$port" || echo "$port $name"
+      done >> "$want"
+  done
+  # add new routes (first personality to claim a port keeps it)
+  sort -n -k1,1 -s "$want" | awk '!seen[$1]++' | while read -r port name; do
+    if [ -f "$R/$port" ]; then continue; fi
+    if mon "$name" "hostfwd_add n0 tcp::$port-:$port"; then
+      echo "$name" > "$R/$port"; log "machine:$port -> $name"
+    fi
+  done
+  # remove routes nobody serves any more
+  for f in "$R"/*; do
+    [ -f "$f" ] || continue
+    port=$(basename "$f") name=$(cat "$f")
+    if ! grep -q "^$port $name\$" "$want"; then
+      mon "$name" "hostfwd_remove n0 tcp::$port"
+      rm -f "$f"; log "machine:$port closed ($name)"
+    fi
+  done
+  rm -f "$want"
+  sleep "$INTERVAL"
+done

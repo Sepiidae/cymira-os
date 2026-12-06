@@ -5,8 +5,9 @@ Usage: tests/boot.py [--keep] [CMD ...]
 With no CMDs, runs the default acceptance checks. Exits non-zero on failure.
 Only uses the standard library (pty-based expect).
 """
-import functools, os, pty, re, select, signal, subprocess, sys, time
+import functools, os, pty, socket, re, select, signal, subprocess, sys, time
 
+os.environ.setdefault("CYMIRA_FWD", "8081")   # outer host -> machine, for port routing
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROMPT = re.compile(os.environ.get("CYMIRA_PROMPT", r"root@cymira:[^\r\n]*[#$] ").encode())
 print = functools.partial(print, flush=True)
@@ -156,6 +157,27 @@ USER_CHECKS = [
      "users: only root may operate the nucleus"),
 ]
 
+# One network identity (#5): a server in FreeBSD is reachable at the machine.
+PORT_CHECKS = [
+    ("cym exec freebsd daemon -f sh -c 'while :; do echo hello-from-freebsd | nc -N -l 8081; done'; "
+     "i=0; until [ -f /run/cymira/ports/8081 ] || [ $i -ge 30 ]; do sleep 1; i=$((i+1)); done; cat /run/cymira/ports/8081",
+     r"^freebsd$", "ports: FreeBSD listener gets a machine port route"),
+    ("nc -w 5 10.0.2.2 8081 </dev/null", r"hello-from-freebsd", "ports: Alpine reaches it at the machine address"),
+]
+PORT_CLOSE_CHECK = ("cym exec freebsd sh -c 'pkill -f hello-from-freebsd; pkill -f \"nc -N -l 8081\"'; "
+                    "i=0; while [ -f /run/cymira/ports/8081 ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done; "
+                    "ls /run/cymira/ports/8081 2>&1",
+                    r"No such file", "ports: route removed when the server stops")
+
+
+def host_fetch(port, timeout=10):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
+            s.settimeout(timeout)
+            return s.recv(256).decode(errors="replace")
+    except OSError as e:
+        return f"error: {e}"
+
 
 def wait_up(c, name, limit=900):
     st = c.run(f"i=0; while [ \"$(cat /run/cymira/personalities/{name}/state)\" != up ] && [ $i -lt {limit} ]; do sleep 2; i=$((i+2)); done; cat /run/cymira/personalities/{name}/state", timeout=limit + 60)
@@ -230,6 +252,14 @@ def main():
             if up == {"freebsd", "ubuntu"}:
                 failed += run_checks(c, MERGED_CHECKS)
                 failed += run_checks(c, USER_CHECKS)
+                failed += run_checks(c, PORT_CHECKS)
+                got = host_fetch(8081)
+                ok = "hello-from-freebsd" in got
+                failed += not ok
+                print(f"[{'PASS' if ok else 'FAIL'}] ports: the outside world reaches FreeBSD at machine:8081")
+                if not ok:
+                    print(f"    {got!r}")
+                failed += run_checks(c, [PORT_CLOSE_CHECK])
     except (TimeoutError, EOFError) as e:
         print(f"[FAIL] {e}")
         failed += 1

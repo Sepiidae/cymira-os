@@ -29,7 +29,8 @@ GitHub issues are the source of truth; this file is a summary.
 - [ ] Windows -> other-OS trampolines; aarch64 Windows; RemoteApp GUI
 
 ## M2: deepen the illusion
-- [ ] Single network identity: nucleus bridge `cym0` + NAT instead of per-guest slirp
+- [x] Single network identity: shared NAT outbound; port routes (`portroute`) make any personality's server reachable at machine:PORT
+- [ ] Cross-personality `localhost` (a server in FreeBSD reachable at 127.0.0.1 from Alpine)
 - [x] Unified users/UIDs (`cym useradd`); identity stamped by guest relays + per-personality tokens; agents drop privileges
 - [x] Merged process view: `cym ps` / `cym kill` with machine-global PIDs (CID*1000000+pid)
 - [ ] Seamless GUI: Wayland compositor in the primary personality + waypipe from the others

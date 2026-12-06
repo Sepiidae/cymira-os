@@ -117,6 +117,24 @@ in `/run/cymira/lib`. Alpine copies the binary at boot, containers
 bind-mount it, and natively built agents (FreeBSD) are recompiled and
 restarted by `cymd` over the root channel when the source changed.
 
+### Port routes (one network identity)
+
+Outbound, every personality is already NATed through the nucleus, so it
+shares the machine's address. Inbound, `portroute` (a nucleus service) does
+for ports what `cymd` does for commands. Every 5 s it asks each VM
+personality which TCP ports it serves on the wildcard address (via the
+distributed `ports.sh`: `/proc/net/tcp` on Linux, `sockstat` on FreeBSD).
+It then adds or removes a QEMU `hostfwd` through that VM's monitor, so
+`machine:PORT` reaches whichever OS is listening. The first claimant keeps
+a port, and nucleus/agent ports are reserved. Routes are listed in
+`/run/cymira/ports/PORT`. Containers share their host's network namespace,
+so their servers route through the host VM. Loopback-only listeners stay
+private.
+
+From inside a personality the machine is `10.0.2.2`. In development,
+`CYMIRA_FWD="8080 2222" make run` forwards those ports from the
+workstation to the machine.
+
 ### Transport fallback
 
 Linux agents listen on vsock 5555 **and** TCP 5555. If the nucleus kernel has

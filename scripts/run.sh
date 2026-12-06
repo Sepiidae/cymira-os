@@ -28,6 +28,10 @@ case "$ARCH" in
   x86_64)  MACHINE=q35; CONSOLE=ttyS0 ;;
 esac
 
+# Development: forward these host ports to the machine (CYMIRA_FWD="8080 2222").
+FWD=""
+for p in ${CYMIRA_FWD:-}; do FWD="$FWD,hostfwd=tcp::$p-:$p"; done
+
 # Nested KVM inside an emulated (TCG) nucleus is unreliable: emulate there too.
 [ "$ACCEL" = tcg ] && CYMIRA_CMDLINE="cymira.accel=tcg ${CYMIRA_CMDLINE:-}"
 
@@ -36,6 +40,6 @@ exec "qemu-system-$ARCH" -M "$MACHINE" -accel "$ACCEL" -cpu "$CPU" -m "$MEM" -sm
   -kernel "$OUT/kernel/vmlinuz" -initrd "$OUT/nucleus.cpio.gz" \
   -append "console=$CONSOLE quiet ${CYMIRA_CMDLINE:-}" \
   -drive file="$OUT/store.img",if=virtio,format=raw,cache=writeback \
-  -nic user,model=virtio-net-pci \
+  -nic "user,model=virtio-net-pci$FWD" \
   -device virtio-rng-pci \
   -nographic ${CYMIRA_QEMU_ARGS:-}

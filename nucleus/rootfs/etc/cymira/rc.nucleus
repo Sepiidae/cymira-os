@@ -42,7 +42,8 @@ echo nucleus > /run/cymira/personalities/nucleus/type
 echo 99 > /run/cymira/personalities/nucleus/priority
 mkdir -p /run/cymira/lib
 cp /usr/bin/cym /usr/share/cymira/cym.c /usr/share/cymira/container-host.sh \
-  /usr/share/cymira/cym-ps.sh /usr/share/cymira/users-sync.sh /run/cymira/lib/
+  /usr/share/cymira/cym-ps.sh /usr/share/cymira/users-sync.sh /usr/share/cymira/ports.sh \
+  /run/cymira/lib/
 # Machine-wide users (cym useradd), and personality tokens (nucleus-only).
 touch /cymira/users.db; cp /cymira/users.db /run/cymira/users
 mkdir -p -m 700 /run/cymira-priv/tokens

@@ -13,6 +13,7 @@ install -Dm644 "$ROOT/src/cym/cym.c" "$R/usr/share/cymira/cym.c"
 install -Dm755 "$ROOT/nucleus/share/container-host.sh" "$R/usr/share/cymira/container-host.sh"
 install -Dm755 "$ROOT/nucleus/share/cym-ps.sh" "$R/usr/share/cymira/cym-ps.sh"
 install -Dm755 "$ROOT/nucleus/share/users-sync.sh" "$R/usr/share/cymira/users-sync.sh"
+install -Dm755 "$ROOT/nucleus/share/ports.sh" "$R/usr/share/cymira/ports.sh"
 cp -a "$ROOT/nucleus/rootfs/." "$R/"
 ln -sf /sbin/init "$R/init"
 # The nucleus never needs these; keep it small. Keep only this arch's UEFI
