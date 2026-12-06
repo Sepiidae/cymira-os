@@ -1,0 +1,54 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-boot:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            qemu: qemu-system-x86
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            qemu: qemu-system-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build container
+        run: make docker-image IMAGE=cymira-os
+
+      - name: Protocol smoke test (cym)
+        run: docker run --rm -v "$PWD:/src" cymira-os tests/smoke-cym.sh
+
+      - name: Build nucleus + store (Alpine personality)
+        run: |
+          make docker-build IMAGE=cymira-os PERSONALITIES=alpine
+          sudo chown -R "$(id -u):$(id -g)" out
+
+      - name: Install QEMU and enable KVM
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq ${{ matrix.qemu }} qemu-efi-aarch64 ipxe-qemu
+          if [ -e /dev/kvm ]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+            sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          fi
+          ls -l /dev/kvm || echo "no KVM: booting under TCG"
+
+      - name: Boot + acceptance checks
+        env:
+          CYMIRA_BOOT_TIMEOUT: "1500"
+          CYMIRA_NESTED: "0"
+        run: python3 tests/boot.py
+
+      - name: Console log
+        if: always()
+        run: tail -c 20000 out/boot-test.log || true
