@@ -1,0 +1,6 @@
+out/
+out-*/
+.git/
+*.img
+*.qcow2
+*.iso

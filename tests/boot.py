@@ -73,6 +73,31 @@ CHECKS = [
     ("echo shared > /home/root/.cymira-test && cat /home/root/.cymira-test", r"^shared$", "home is writable"),
 ]
 
+# Run only if the FreeBSD personality is in the store. First boot provisions
+# the guest (compiles cym, reboots), so allow a generous wait.
+FREEBSD_CHECKS = [
+    ("cym exec freebsd uname -s", r"^FreeBSD$", "freebsd: cym exec reaches FreeBSD"),
+    ("freebsd-version | tr a-z A-Z", r"^\d+\.\d+-RELEASE", "freebsd: transparent command + cross-OS pipe"),
+    ("echo a2f > /home/root/.t1; cym exec freebsd cat /home/root/.t1", r"^a2f$", "freebsd: shared home (alpine->freebsd)"),
+    ("cym exec freebsd sh -c 'echo f2a > /home/root/.t2'; cat /home/root/.t2", r"^f2a$", "freebsd: shared home (freebsd->alpine)"),
+    ("cd /home/root && cym exec freebsd pwd", r"^/home/root$", "freebsd: cwd propagates"),
+    ("cym exec freebsd hostname", r"^cymira$", "freebsd: unified machine identity"),
+    ("cym exec freebsd sh -c 'apk --version'", r"^apk-tools", "freebsd: reverse route FreeBSD->Alpine via portd"),
+    ("cym exec freebsd sh -c 'exit 42'; echo rc=$?", r"rc=42", "freebsd: exit status"),
+]
+
+
+def run_checks(c, checks):
+    failed = 0
+    for cmd, rx, desc in checks:
+        out = c.run(cmd)
+        ok = re.search(rx, out, re.M) is not None
+        failed += not ok
+        print(f"[{'PASS' if ok else 'FAIL'}] {desc}")
+        if not ok:
+            print(f"    $ {cmd}\n    {out!r}")
+    return failed
+
 
 def main():
     args = [a for a in sys.argv[1:] if a != "--keep"]
@@ -87,13 +112,18 @@ def main():
             for cmd in args:
                 print(f"$ {cmd}\n{c.run(cmd, timeout=300)}")
         else:
-            for cmd, rx, desc in CHECKS:
-                out = c.run(cmd)
-                ok = re.search(rx, out, re.M) is not None
-                failed += not ok
-                print(f"[{'PASS' if ok else 'FAIL'}] {desc}")
-                if not ok:
-                    print(f"    $ {cmd}\n    {out!r}")
+            failed += run_checks(c, CHECKS)
+            if c.run("cat /run/cymira/personalities/freebsd/type 2>/dev/null") == "bsd-vm":
+                t1 = time.time()
+                st = c.run("i=0; while [ \"$(cat /run/cymira/personalities/freebsd/state)\" != up ] && [ $i -lt 900 ]; do sleep 2; i=$((i+2)); done; cat /run/cymira/personalities/freebsd/state", timeout=960)
+                if st.strip().endswith("up"):
+                    print(f"freebsd up after {time.time() - t1:.0f}s more")
+                    failed += run_checks(c, FREEBSD_CHECKS)
+                else:
+                    print(f"[FAIL] freebsd never came up: {st!r}")
+                    failed += 1
+            else:
+                print("[SKIP] freebsd personality not built")
     except (TimeoutError, EOFError) as e:
         print(f"[FAIL] {e}")
         failed += 1

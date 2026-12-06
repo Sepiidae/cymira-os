@@ -82,10 +82,27 @@ If both ends of the client are a TTY, the agent allocates a pty and forwards
 window-size changes. Otherwise it uses pipes and forwards signals to the
 remote process group.
 
-From inside a guest, `/run/cymira/portd.sock` is visible over 9p but can't be
-connected to, so the client falls back to `vsock:2:5554` (the nucleus as seen
-from a guest). Guests can only reach each other through portd. That's
+The client tries portd at `$CYMIRA_PORTD`, then the unix socket, then
+`vsock:2:5554` (the nucleus as seen from a guest), then `tcp:10.0.2.2:5554`.
+The unix socket is visible inside guests over 9p but can't be connected to.
+`tcp:10.0.2.2:5554` is the QEMU slirp gateway, forwarded to portd's
+loopback-only TCP listener. Guests without vsock (FreeBSD) run their agent
+on TCP 5555, which the nucleus reaches through a hostfwd at
+`127.0.0.1:(6000+CID)`. Guests can only reach each other through portd. That's
 intentional: it's where per-personality policy will live.
+
+## Personality types
+
+| TYPE | Boot | Agent | Shared FS | Example |
+|---|---|---|---|---|
+| `linux-vm` | direct kernel + `guest-boot` initramfs | vsock | virtio-9p | Alpine |
+| `bsd-vm` | UEFI (aarch64) / BIOS (x86_64) from its own disk; `cidata` seed ISO | TCP | p9fs (FreeBSD 15+) | FreeBSD 15.1 |
+
+### Command collisions
+
+When two personalities ship the same command name (`sysctl`, `ls`, `sh`,
+...), the lower `PRIORITY` owns the route. Within a personality, its own
+binary always wins. To reach a specific one, use `cym exec <name> <cmd>`.
 
 ## Illusion techniques (current and planned)
 
