@@ -9,7 +9,15 @@ import functools, os, pty, socket, re, select, signal, subprocess, sys, time
 
 os.environ.setdefault("CYMIRA_FWD", "8081")   # outer host -> machine, for port routing
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PROMPT = re.compile(os.environ.get("CYMIRA_PROMPT", r"root@cymira:[^\r\n]*[#$] ").encode())
+# CYMIRA_QUICK=nucleus: test the nucleus alone. The session is told not to wait
+# for the primary personality (cymira.wait=0), so it drops to the nucleus
+# shell. For hosts without KVM (arm64 CI), where a personality would be
+# emulated inside an emulated nucleus and takes far too long to boot.
+NUCLEUS_ONLY = os.environ.get("CYMIRA_QUICK") == "nucleus"
+if NUCLEUS_ONLY:
+    os.environ["CYMIRA_CMDLINE"] = "cymira.wait=0 " + os.environ.get("CYMIRA_CMDLINE", "")
+PROMPT = re.compile(os.environ.get("CYMIRA_PROMPT",
+                                   r"(?m)^cymira:[^\r\n]*# " if NUCLEUS_ONLY else r"root@cymira:[^\r\n]*[#$] ").encode())
 print = functools.partial(print, flush=True)
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[a-zA-Z]")
 
@@ -139,6 +147,7 @@ UBUNTU_CHECKS = [
     ("echo a2u > /home/root/.t3; cym exec ubuntu cat /home/root/.t3", r"^a2u$", "ubuntu: shared home"),
     ("cym exec ubuntu sh -c 'freebsd-version'", r"^\d+\.\d+-RELEASE", "ubuntu: route container->FreeBSD via portd"),
     ("cym exec ubuntu sh -c 'exit 5'; echo rc=$?", r"rc=5", "ubuntu: exit status"),
+    ("cym exec ubuntu stat -c %a /tmp", r"^1777$", "ubuntu: /tmp is 1777 (apt runs gpgv as _apt)"),
 ]
 
 # Need FreeBSD and Ubuntu up.
@@ -192,6 +201,17 @@ SNAPSHOT_CHECKS = [
 ]
 
 
+NUCLEUS_CHECKS = [
+    ("cat /etc/cymira/nucleus.conf | grep PRIMARY; cat /run/cymira/personalities/nucleus/state", r"PRIMARY=alpine\s+up",
+     "nucleus: registry and nucleus personality"),
+    ("cym ls", r"alpine\s+(booting|up)", "nucleus: cymd is booting the primary personality"),
+    ("cym exec nucleus sh -c 'echo via-portd; exit 4'; echo rc=$?", r"via-portd\s+rc=4", "nucleus: portd -> nucleus agent round trip"),
+    ("cym exec nucleus id -un", r"^root$", "nucleus: identity stamped by portd (root)"),
+    ("ls /run/cymira/lib", r"cym\.c[\s\S]*users-sync\.sh", "nucleus: agent + scripts published for personalities"),
+    ("ls -l /run/cymira-priv/policy | grep -c /cymira/policy", r"^1$", "nucleus: session policy in place"),
+]
+
+
 def host_fetch(port, timeout=10):
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
@@ -234,6 +254,9 @@ WINDOWS_CHECKS = [
 
 
 def main():
+    # An outer `timeout` sends SIGTERM: exit through `finally` so QEMU is
+    # killed too, instead of being left running (holding the forwarded port).
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(124))
     args = [a for a in sys.argv[1:] if a != "--keep"]
     log = os.path.join(ROOT, "out", "boot-test.log")
     c = Console(log)
@@ -248,6 +271,9 @@ def main():
         else:
             if not WINDOWS_BUILT:
                 print("[SKIP] windows personality not built (make windows)")
+            if NUCLEUS_ONLY:
+                failed += run_checks(c, NUCLEUS_CHECKS)
+                raise StopIteration
             if os.environ.get("CYMIRA_QUICK") == "1":
                 # No KVM (e.g. arm64 CI runners): every command is double-
                 # emulated, so check the core path only (plus poweroff).
@@ -297,7 +323,7 @@ def main():
         if "--keep" not in sys.argv:
             if not args and not failed:
                 t2 = time.time()
-                ok = c.poweroff()
+                ok = c.poweroff(timeout=600 if NUCLEUS_ONLY else 180)
                 failed += not ok
                 print(f"[{'PASS' if ok else 'FAIL'}] machine poweroff from the session ({time.time() - t2:.0f}s)")
             elif args:

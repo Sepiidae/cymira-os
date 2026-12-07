@@ -21,7 +21,9 @@ jobs:
           - arch: aarch64
             runner: ubuntu-24.04-arm
             qemu: qemu-system-arm
-            quick: "1"   # no KVM on arm runners: core checks only
+            # No KVM on arm runners: a personality would be emulated inside an
+            # emulated nucleus (>25 min to boot), so test the nucleus alone.
+            quick: "nucleus"
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
@@ -58,4 +60,21 @@ jobs:
 
       - name: Console log
         if: always()
+        run: tail -c 20000 out/boot-test.log || true
+
+      # The same machine booted the way real hardware boots it: UEFI firmware
+      # -> EFI/BOOT/BOOTX64.EFI (UKI) on a GPT disk -> store partition (#12).
+      - name: Firmware-boot the disk image
+        if: matrix.arch == 'x86_64'
+        env:
+          CYMIRA_DISK: "1"
+          CYMIRA_QUICK: "1"
+          CYMIRA_BOOT_TIMEOUT: "900"
+        run: |
+          docker run --rm -e DISK_CONSOLE=serial -v "$PWD/out:/src/out" cymira-os make disk
+          sudo chown -R "$(id -u):$(id -g)" out
+          python3 tests/boot.py
+
+      - name: Disk console log
+        if: always() && matrix.arch == 'x86_64'
         run: tail -c 20000 out/boot-test.log || true
