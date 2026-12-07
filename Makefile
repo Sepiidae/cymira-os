@@ -2,6 +2,7 @@
 #   make docker-build   build everything inside the multi-arch container (host)
 #   make run            boot the nucleus under QEMU (host or container)
 #   make all            build everything (inside the container)
+#   make docker-disk    out/cymira-disk.img: UEFI-bootable disk (CYMIRA_DISK=1 make run)
 #   make docker-windows WINDOWS_ISO=/path.iso
 #                       opt-in Windows personality (x86_64; see docs/WINDOWS.md)
 IMAGE   ?= cymira-os$(if $(PLATFORM),-$(subst /,-,$(PLATFORM)))
@@ -10,7 +11,7 @@ OUT     ?= $(CURDIR)/out
 # Personalities to build into the store (each has personalities/<name>/build.sh).
 PERSONALITIES ?= alpine freebsd ubuntu
 
-.PHONY: all cym cym-win windows docker-cym-win docker-windows kernel guest-boot personalities nucleus store run test docker-image docker-build docker-run clean distclean
+.PHONY: disk docker-disk all cym cym-win windows docker-cym-win docker-windows kernel guest-boot personalities nucleus store run test docker-image docker-build docker-run clean distclean
 
 all: store nucleus
 
@@ -33,6 +34,10 @@ nucleus: cym kernel
 store: guest-boot personalities
 	scripts/build-store.sh
 
+# Firmware-bootable disk: ESP with a unified kernel image + the store (#12).
+disk:
+	scripts/build-disk.sh
+
 run:
 	scripts/run.sh
 
@@ -46,6 +51,9 @@ docker-image:
 docker-build: docker-image
 	mkdir -p $(OUT)
 	docker run --rm $(if $(PLATFORM),--platform $(PLATFORM)) -e REIMAGE -e STORE_RESET -v $(OUT):/src/out $(IMAGE) make all PERSONALITIES="$(PERSONALITIES)"
+
+docker-disk: docker-build
+	docker run --rm $(if $(PLATFORM),--platform $(PLATFORM)) -e DISK_CONSOLE -e DISK_CMDLINE -v $(OUT):/src/out $(IMAGE) make disk
 
 # Windows needs mingw-w64 (x86_64-only in Alpine) and an x86_64 nucleus, so
 # these always use an amd64 container. Pass /dev/kvm through when there is one.

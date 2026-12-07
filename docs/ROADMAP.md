@@ -39,4 +39,5 @@ GitHub issues are the source of truth; this file is a summary.
 ## M3: hardening
 - [x] portd policy: which personality may call which (`/cymira/policy`)
 - [x] Flow control: each direction has its own thread in client and agent (no more deadlock on big bidirectional streams)
-- [ ] Bare-metal boot (EFI stub + store on a real disk)
+- [x] Firmware boot: `make docker-disk` builds a GPT disk (ESP with a UKI + store partition), booted via UEFI in CI
+- [ ] Bare metal on real hardware: a hardware kernel flavour (`linux-lts`) with storage/NIC drivers, store on an existing disk partition

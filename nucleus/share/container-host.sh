@@ -30,9 +30,11 @@ case "$cmd" in
     mkdir -p "$R/home" "$R/run/cymira" "$R/tmp"
     # Same identity, same /home, same registry as every other personality.
     # No network namespace: the container shares its host's network.
+    # /tmp must be 1777 like a real one: apt verifies signatures as _apt.
     exec bwrap \
       --bind "$R" / \
-      --dev /dev --proc /proc --tmpfs /tmp \
+      --dev /dev --proc /proc \
+      --perms 1777 --tmpfs /tmp \
       --bind /home /home \
       --ro-bind /run/cymira /run/cymira \
       --ro-bind /run/cymira/lib/cym /usr/bin/cym \

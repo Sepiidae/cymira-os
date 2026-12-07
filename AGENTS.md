@@ -28,6 +28,9 @@ make docker-build PLATFORM=linux/amd64
 make run                       # interactive boot (Ctrl-a x quits)
 tests/boot.py                  # automated boot + acceptance checks (must pass)
 tests/boot.py 'cmd' 'cmd2'     # boot and run ad-hoc commands in the session
+CYMIRA_QUICK=nucleus tests/boot.py   # nucleus only (no KVM: what arm64 CI runs)
+make docker-disk DISK_CONSOLE=serial && CYMIRA_DISK=1 CYMIRA_QUICK=1 tests/boot.py
+                               # UEFI-bootable disk image, booted via firmware
 make docker-cym-win            # out/bin/cym-agent.exe (amd64 container: mingw is x86_64-only)
 make docker-windows WINDOWS_ISO=/path.iso   # opt-in Windows personality (docs/WINDOWS.md)
 ```

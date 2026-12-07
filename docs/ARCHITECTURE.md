@@ -27,8 +27,13 @@ not by kernel size.
 
 ## Boot sequence
 
-1. Firmware or QEMU loads `vmlinuz` and `nucleus.cpio.gz` (the entire nucleus
-   lives in the initramfs, so it's immutable).
+1. QEMU (`-kernel`), or UEFI firmware booting `cymira-disk.img`, loads
+   `vmlinuz` and `nucleus.cpio.gz`. The entire nucleus lives in the
+   initramfs, so it's immutable. On the disk image both sit in one unified
+   kernel image (systemd-stub + kernel + initramfs + command line) at
+   `\EFI\BOOT\BOOT{AA64,X64}.EFI`, the firmware's removable-media default,
+   so no boot manager is needed. The store is GPT partition 2 and is found by
+   its label as usual (`scripts/build-disk.sh`).
 2. busybox init runs `rc.nucleus`. That script mounts pseudo-filesystems,
    loads virtio/vsock/9p/ext4 modules and mounts the store
    (`LABEL=cymira-store`) at `/cymira`. It also bind-mounts `/cymira/home` at

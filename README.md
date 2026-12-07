@@ -60,7 +60,16 @@ make run                   # boots Cymira on the host QEMU (HVF on macOS, KVM on
 make docker-run            # boots inside the container (TCG; slow but portable)
 
 tests/boot.py              # automated boot + acceptance checks
+
+make docker-disk DISK_CONSOLE=serial   # out/cymira-disk.img: GPT, ESP + store
+CYMIRA_DISK=1 make run     # boot it through UEFI firmware, like real hardware
 ```
+
+`cymira-disk.img` boots on any UEFI machine of the same architecture (write it
+to a disk with `dd`). It holds one unified kernel image (kernel + nucleus +
+command line) at `\EFI\BOOT\BOOT{AA64,X64}.EFI` and the store partition. The
+default console is the screen (`DISK_CONSOLE=tty0`). On real hardware the
+stock `linux-virt` kernel only has virtio drivers so far (see the roadmap).
 
 `store.img` holds the machine's state (personality disks, `/home`), and
 rebuilds update it in place. `make docker-build REIMAGE=alpine` rebuilds one
