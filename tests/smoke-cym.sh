@@ -15,6 +15,7 @@ mkdir -p /run/cymira-priv/tokens
 printf 'demo\nsecret-token\n' > /run/cymira-token; chmod 600 /run/cymira-token
 echo secret-token > /run/cymira-priv/tokens/demo
 $CYM agent -v 0 -t 15555 -a 127.0.0.1 2>/dev/null & A=$!
+export CYM_POLICY=$T/policy
 $CYM portd -v 0 -t 15554 2>/dev/null & P=$!
 trap 'kill $A $P 2>/dev/null; rm -rf $T' EXIT
 sleep 1
@@ -51,9 +52,17 @@ id alice >/dev/null 2>&1 || adduser -D alice 2>/dev/null
 chmod 755 $T $CYM
 check "identity: root via relay" "root" "$($CYM exec demo id -un)"
 check "identity: user via relay" "alice" "$(su alice -s /bin/sh -c "CYMIRA_RUN=$CYMIRA_RUN CYM_NOPTY=1 $CYM exec demo id -un" 2>&1)"
+# Policy (#10): portd matches caller personality, target and user; first rule wins.
+printf '# test\nallow demo demo root\ndeny demo demo\n' > $CYM_POLICY
+check "policy: allowed rule" "root" "$($CYM exec demo id -un)"
+check "policy: denied by rule" "denied" "$(su alice -s /bin/sh -c "CYMIRA_RUN=$CYMIRA_RUN CYM_NOPTY=1 $CYM exec demo id -un" 2>&1 | grep -o denied)"
+rm -f $CYM_POLICY
 check "identity: forged token -> nobody" "nobody" "$(echo bad > /run/cymira-priv/tokens/demo; su alice -s /bin/sh -c "CYMIRA_RUN=$CYMIRA_RUN CYM_NOPTY=1 $CYM exec demo id -un" 2>&1; echo secret-token > /run/cymira-priv/tokens/demo)"
 rm -f /run/cymira-token
 check "identity: no token -> nobody" "nobody" "$($CYM exec demo id -un)"
+echo 'deny anonymous *' > $CYM_POLICY
+check "policy: unauthenticated caller denied" "denied" "$($CYM exec demo true 2>&1 | grep -o denied)"
+rm -f $CYM_POLICY
 check "direct to agent" "direct" "$(CYMIRA_DIRECT=tcp:127.0.0.1:15555 $CYM exec any echo direct)"
 # On-demand: portd wakes the supervisor through the FIFO and holds the client
 # until state is "up" (a stand-in for cymd does the boot here).

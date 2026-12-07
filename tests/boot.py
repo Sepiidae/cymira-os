@@ -109,6 +109,10 @@ CHECKS = [
     ("echo shared > /home/root/.cymira-test && cat /home/root/.cymira-test", r"^shared$", "home is writable"),
     ("CYMIRA_DIRECT=tcp:127.0.0.1:5555 cym exec x id -u 2>/dev/null; echo rc=$?", r"^rc=[1-9]",
      "agent refuses local (non-nucleus) peers"),
+    # portd policy (#10): deny alpine->alpine, check, then restore via the nucleus.
+    ("cym exec nucleus sh -c 'cp /cymira/policy /tmp/p; echo deny alpine alpine >> /cymira/policy';"
+     " cym exec alpine true 2>&1; cym exec nucleus cp /tmp/p /cymira/policy; cym exec alpine echo restored",
+     r"denied by policy\s+restored", "portd policy denies and allows"),
 ]
 
 # Run only if the FreeBSD personality is in the store. First boot provisions
@@ -124,6 +128,8 @@ FREEBSD_CHECKS = [
     ("cym exec freebsd sh -c 'exit 42'; echo rc=$?", r"rc=42", "freebsd: exit status"),
     ("cym exec freebsd sh -c 'CYMIRA_DIRECT=tcp:127.0.0.1:5555 cym exec x id -u 2>/dev/null; echo rc=$?'", r"^rc=[1-9]",
      "freebsd: agent refuses local (non-nucleus) peers"),
+    # First boot upgrades base and reboots; that is "provisioning", never "stopped" (#15).
+    ("grep -c 'freebsd: stopped' /run/cymira/cymd.log", r"^0$", "freebsd: no spurious stop while provisioning"),
 ]
 
 UBUNTU_CHECKS = [

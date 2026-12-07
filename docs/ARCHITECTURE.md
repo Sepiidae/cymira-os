@@ -117,6 +117,26 @@ in `/run/cymira/lib`. Alpine copies the binary at boot, containers
 bind-mount it, and natively built agents (FreeBSD) are recompiled and
 restarted by `cymd` over the root channel when the source changed.
 
+### Policy (which personality may call which)
+
+portd checks every session against `/cymira/policy` in the store (linked as
+`/run/cymira-priv/policy`, never shared with guests; re-read on each session,
+so edits apply at once). Like Mach port rights, a personality reaches another
+only if the policy grants it:
+
+```
+# allow|deny FROM TO [USER]      fnmatch patterns, first match wins,
+deny  windows  nucleus           # no match: allowed
+allow *        freebsd  root
+deny  *        freebsd
+```
+
+`FROM` is the personality whose relay authenticated with its token,
+`nucleus` for nucleus-local clients, or `anonymous` for anyone else. Container
+personalities share their host's relay, so they call as the host (e.g.
+`alpine`). `USER` is the identity portd will stamp. A denied client gets
+status 2 and `access to personality 'X' denied by policy`.
+
 ### Port routes (one network identity)
 
 Outbound, every personality is already NATed through the nucleus, so it
@@ -148,6 +168,8 @@ for FreeBSD.
 /cymira/kernel/{vmlinuz,guest-boot.cpio.gz}
 /cymira/personalities/<name>/{personality.conf,rootfs.img|disk.qcow2,...}
 /cymira/home/            -> shared by every personality as /home (virtio-9p)
+/cymira/users.db         machine-wide users (cym useradd)
+/cymira/policy           portd session policy (nucleus-only)
 ```
 
 ## Registry (`/run/cymira`, shared read-only with every personality)
@@ -156,7 +178,7 @@ for FreeBSD.
 portd.sock                         nucleus-local broker socket
 personalities/<name>/addr          vsock:CID:5555 | tcp:HOST:PORT
 personalities/<name>/{state,priority,type,console.log,qemu.log,monitor.sock}
-                                   state: booting|up|stopped|ondemand|unsupported
+                                   state: booting|provisioning|up|stopped|ondemand|unsupported
 personalities/<name>/{ondemand,wake}  on-demand marker + wake-up FIFO (ONDEMAND=1)
 routes/<cmd>                       name of the personality that provides <cmd>
 bin/<cmd> -> /usr/bin/cym          trampolines (last on every personality's PATH)
@@ -170,7 +192,8 @@ because `/run/cymira/bin` is last on its `PATH`.
 ## `cym` protocol
 
 Every client connects to portd and sends `"CYMR" str(personality)`. portd
-replies with one status byte, connects to the target agent and then just
+replies with one status byte (0 ok, 1 unknown/unreachable, 2 denied by
+policy), connects to the target agent and then just
 splices bytes. The session protocol runs end to end between client and agent:
 
 ```

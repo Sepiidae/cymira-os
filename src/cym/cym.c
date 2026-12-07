@@ -59,6 +59,7 @@
 #include <termios.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <fnmatch.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -346,6 +347,7 @@ static int client_exec(const char *personality, int argc, char **argv) {
 			die("send failed");
 		unsigned char ok;
 		if (read_all(fd, &ok, 1) < 0) die("port broker hung up");
+		if (ok == 2) die("access to personality '%s' denied by policy", personality);
 		if (ok != 0) die("personality '%s' is unknown or unreachable", personality);
 	}
 
@@ -883,28 +885,61 @@ static int token_ok(const char *name, const char *tok) {
 	return d == 0;
 }
 
+/* Policy: may caller personality FROM (as USER) open a session in TO?
+ * $CYM_POLICY (default /run/cymira-priv/policy, nucleus-only) holds lines
+ *     allow|deny FROM TO [USER]
+ * with fnmatch(3) patterns; '#' starts a comment. The first matching line
+ * wins; with no match (or no file) the session is allowed. FROM is the name
+ * the caller's relay authenticated as, "nucleus" for local clients, or
+ * "anonymous" for unauthenticated callers. */
+static int policy_allows(const char *from, const char *to, const char *user) {
+	const char *path = getenv("CYM_POLICY");
+	FILE *f = fopen(path && *path ? path : "/run/cymira-priv/policy", "r");
+	if (!f) return 1;
+	char line[512];
+	int allow = 1;
+	while (fgets(line, sizeof line, f)) {
+		char *h = strchr(line, '#');
+		if (h) *h = 0;
+		char act[16], pf[128], pt[128], pu[128] = "*";
+		int n = sscanf(line, "%15s %127s %127s %127s", act, pf, pt, pu);
+		if (n < 3) continue;
+		if (fnmatch(pf, from, 0) || fnmatch(pt, to, 0) || fnmatch(pu, user, 0)) continue;
+		allow = !strcmp(act, "allow");
+		break;
+	}
+	fclose(f);
+	return allow;
+}
+
 static void portd_session(int c) {
 	unsigned char m[4];
-	char addr[256], who[256] = "nobody";
-	unsigned char fail = 1, ok = 0;
+	char addr[256], who[256] = "nobody", from[256] = "anonymous";
+	unsigned char fail = 1, ok = 0, denied = 2;
 	if (read_all(c, m, 4) < 0) _exit(1);
 	/* Identity. A personality's relay vouches with its token; a nucleus-local
 	 * unix client is known by its kernel uid; anyone else is "nobody". */
 	if (!memcmp(m, CYM_AUTH_MAGIC, 4)) {
 		char *pn = recv_str(c), *tk = recv_str(c), *us = recv_str(c);
 		if (!pn || !tk || !us) _exit(1);
-		if (token_ok(pn, tk) && valid_username(us)) snprintf(who, sizeof who, "%s", us);
+		if (token_ok(pn, tk)) {
+			snprintf(from, sizeof from, "%s", pn);
+			if (valid_username(us)) snprintf(who, sizeof who, "%s", us);
+		}
 		if (read_all(c, m, 4) < 0) _exit(1);
 	} else {
 		struct sockaddr_storage ss;
 		socklen_t l = sizeof ss;
-		if (getsockname(c, (struct sockaddr *)&ss, &l) == 0 && ss.ss_family == AF_UNIX)
+		if (getsockname(c, (struct sockaddr *)&ss, &l) == 0 && ss.ss_family == AF_UNIX) {
 			uid_name(peer_uid(c), who, sizeof who);
+			strcpy(from, "nucleus");
+		}
 	}
 	if (memcmp(m, CYM_ROUTE_MAGIC, 4)) _exit(1);
 	char *name = recv_str(c);
 	if (!name || !*name || strchr(name, '/') || name[0] == '.') { write_all(c, &fail, 1); _exit(1); }
 	if (lookup_personality(name, addr, sizeof addr) < 0) { write_all(c, &fail, 1); _exit(1); }
+	if (!policy_allows(from, name, who)) { write_all(c, &denied, 1); _exit(1); }
 	if (ondemand_wait(c, name) < 0) { write_all(c, &fail, 1); _exit(1); }
 	int t = connect_addr(addr);
 	if (t < 0) { write_all(c, &fail, 1); _exit(1); }
