@@ -44,7 +44,10 @@ for d in "$S"/personalities/*/; do
   fi
   for f in "$d"*; do
     base=$(basename "$f")
-    if [ "$base" = personality.conf ] || [ "$reimage" = 1 ]; then
+    # New files (e.g. a disk renamed by a format change) are always written;
+    # existing disks only with REIMAGE, so personality state survives rebuilds.
+    if [ "$base" = personality.conf ] || [ "$reimage" = 1 ] ||
+       ! exists "/personalities/$name/$base"; then
       [ "$base" = personality.conf ] || log "  ~ writing $name/$base"
       put "$f" "/personalities/$name/$base"
     fi

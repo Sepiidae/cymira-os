@@ -176,6 +176,20 @@ PORT_CLOSE_CHECK = ("cym exec freebsd sh -c 'pkill -f hello-from-freebsd; pkill 
                     r"No such file", "ports: route removed when the server stops")
 
 
+# Snapshots (#9): live create on Alpine; full rollback cycle on FreeBSD.
+SNAPSHOT_CHECKS = [
+    ("cym snapshot create alpine a1 && cym snapshot list alpine | grep -c ' a1 '; cym snapshot delete alpine a1",
+     r"^1\s+alpine: snapshot 'a1' deleted", "snapshot: live create/list/delete on the running Alpine"),
+    ("cym snapshot rollback alpine a1 2>&1; cym snapshot create ubuntu x 2>&1",
+     r"no snapshot 'a1'[\s\S]*container", "snapshot: refuses unknown tags and containers"),
+    ("cym exec freebsd rm -f /root/snap.t; cym snapshot create freebsd t1 >/dev/null;"
+     " cym exec freebsd sh -c 'echo x > /root/snap.t; sync';"
+     " cym snapshot rollback freebsd t1 | tail -1; cym exec freebsd sh -c 'test -e /root/snap.t; echo rc=$?';"
+     " cym snapshot delete freebsd t1",
+     r"freebsd: up\s+rc=1\s+freebsd: snapshot 't1' deleted", "snapshot: FreeBSD rolled back (later write undone)", 600),
+]
+
+
 def host_fetch(port, timeout=10):
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
@@ -271,6 +285,7 @@ def main():
                 if not ok:
                     print(f"    {got!r}")
                 failed += run_checks(c, [PORT_CLOSE_CHECK])
+                failed += run_checks(c, SNAPSHOT_CHECKS)
     except StopIteration:
         pass
     except (TimeoutError, EOFError) as e:

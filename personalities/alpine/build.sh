@@ -14,6 +14,10 @@ sed -i 's/^root:[^:]*:/root::/' "$R/etc/shadow"
 cp "$R/etc/apk/repositories" "$R/etc/apk/repositories" 2>/dev/null || true
 mkdir -p "$DEST"
 cp "$P/personality.conf" "$DEST/"
-rm -f "$DEST/rootfs.img"
-mkfs.ext4 -q -F -L alpine -d "$R" "$DEST/rootfs.img" "${ALPINE_DISK_SIZE:-2G}"
+rm -f "$DEST/rootfs.img" "$DEST/rootfs.qcow2"
+# qcow2, so the nucleus can snapshot it live (cym snapshot).
+T=$(mktemp -d)
+mkfs.ext4 -q -F -L alpine -d "$R" "$T/rootfs.img" "${ALPINE_DISK_SIZE:-2G}"
+qemu-img convert -O qcow2 "$T/rootfs.img" "$DEST/rootfs.qcow2"
+rm -rf "$T"
 rm -rf "$R"

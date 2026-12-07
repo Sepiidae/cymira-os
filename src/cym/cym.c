@@ -1047,7 +1047,8 @@ static void usage(void) {
 	      "       cym ls\n"
 	      "       cym ps [-a]                (every process on the machine)\n"
 	      "       cym kill [-SIG] GPID...\n"
-	      "       cym useradd NAME [GECOS]   (a user on every personality)\n",
+	      "       cym useradd NAME [GECOS]   (a user on every personality)\n"
+	      "       cym snapshot list|create|rollback|delete PERSONALITY [TAG]\n",
 	      stderr);
 	exit(2);
 }
@@ -1065,11 +1066,12 @@ int main(int argc, char **argv) {
 	if (!strcmp(argv[1], "agent")) return agent_main(argc - 1, argv + 1);
 	if (!strcmp(argv[1], "portd")) return portd_main(argc - 1, argv + 1);
 	if (!strcmp(argv[1], "ls")) return cmd_ls();
-	if (!strcmp(argv[1], "useradd")) {
-		/* Users are machine-wide: the nucleus creates them everywhere. */
+	if (!strcmp(argv[1], "useradd") || !strcmp(argv[1], "snapshot")) {
+		/* Machine-wide operations, done by the nucleus (root only):
+		 * users everywhere, and personality disk snapshots. */
 		char **nargv = calloc((size_t)argc + 1, sizeof *nargv);
 		if (!nargv) die("out of memory");
-		nargv[0] = "/usr/libexec/cymira/useradd";
+		nargv[0] = argv[1][0] == 'u' ? "/usr/libexec/cymira/useradd" : "/usr/libexec/cymira/snapshot";
 		for (int i = 2; i < argc; i++) nargv[i - 1] = argv[i];
 		return client_exec("nucleus", argc - 1, nargv);
 	}

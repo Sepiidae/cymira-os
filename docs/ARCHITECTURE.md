@@ -137,6 +137,21 @@ personalities share their host's relay, so they call as the host (e.g.
 `alpine`). `USER` is the identity portd will stamp. A denied client gets
 status 2 and `access to personality 'X' denied by policy`.
 
+### Snapshots
+
+`cym snapshot list|create|rollback|delete NAME [TAG]` (root only, runs in the
+nucleus) keeps internal snapshots inside a personality's qcow2 disk in the
+store. `create` is live: the guest is asked to `sync`, then QEMU's monitor
+takes a disk-only snapshot (`snapshot_blkdev_internal disk0 TAG`); the VM
+keeps running. A full VM-state `savevm` is impossible while 9p shares are
+mounted (they block migration), so a rollback reboots. `rollback` creates
+`$RUN/personalities/NAME/hold` (cymd then keeps the personality down after
+QEMU exits), shuts the guest down cleanly, reverts the disk with
+`qemu-img snapshot -a` and removes the hold, and cymd boots it again.
+Rolling back the primary personality ends the console session, so it needs
+`CYMIRA_FORCE=1`. `/home` is shared and is not part of any snapshot.
+Containers live on their host's disk: snapshot the host.
+
 ### Port routes (one network identity)
 
 Outbound, every personality is already NATed through the nucleus, so it
@@ -166,7 +181,7 @@ for FreeBSD.
 
 ```
 /cymira/kernel/{vmlinuz,guest-boot.cpio.gz}
-/cymira/personalities/<name>/{personality.conf,rootfs.img|disk.qcow2,...}
+/cymira/personalities/<name>/{personality.conf,rootfs.qcow2|disk.qcow2,...}
 /cymira/home/            -> shared by every personality as /home (virtio-9p)
 /cymira/users.db         machine-wide users (cym useradd)
 /cymira/policy           portd session policy (nucleus-only)

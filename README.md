@@ -85,6 +85,8 @@ cym which apk              # which personality provides a command
 cym ps                     # every process on the machine, machine-global PIDs
 cym kill 4000123           # signal a process wherever it runs
 cym useradd alice          # one user, same UID in every OS (root only)
+cym snapshot create freebsd clean    # live disk snapshot (root only)
+cym snapshot rollback freebsd clean  # revert it; the OS reboots into it
 ls /run/cymira/bin         # commands reachable from other personalities
 ```
 

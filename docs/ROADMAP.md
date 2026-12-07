@@ -34,9 +34,9 @@ GitHub issues are the source of truth; this file is a summary.
 - [x] Unified users/UIDs (`cym useradd`); identity stamped by guest relays + per-personality tokens; agents drop privileges
 - [x] Merged process view: `cym ps` / `cym kill` with machine-global PIDs (CID*1000000+pid)
 - [ ] Seamless GUI: Wayland compositor in the primary personality + waypipe from the others
-- [ ] Persist personality changes (`apk add` survives reboot: done, because rootfs is a disk image) and snapshot/rollback via qcow2
+- [x] Persist personality changes (`apk add` survives reboot) and `cym snapshot` create/list/rollback/delete (qcow2 internal snapshots, live create)
 
 ## M3: hardening
-- [ ] portd policy: which personality may call which
+- [x] portd policy: which personality may call which (`/cymira/policy`)
 - [x] Flow control: each direction has its own thread in client and agent (no more deadlock on big bidirectional streams)
 - [ ] Bare-metal boot (EFI stub + store on a real disk)

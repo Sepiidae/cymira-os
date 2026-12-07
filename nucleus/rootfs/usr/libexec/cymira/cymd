@@ -109,7 +109,7 @@ qemu_args() {
   echo "-device virtio-9p-pci,fsdev=run,mount_tag=cymrun"
   echo "-device virtio-rng-pci"
   echo "-serial file:$P/console.log -monitor unix:$P/monitor.sock,server,nowait"
-  echo "-drive file=$dir/$DISK,if=virtio,format=$DISK_FORMAT,cache=writeback"
+  echo "-drive file=$dir/$DISK,if=virtio,format=$DISK_FORMAT,cache=writeback,id=disk0"
   [ "$AGENT" = vsock ] && echo "-device vhost-vsock-pci,guest-cid=$CID"
   case "$TYPE" in
     linux-vm)
@@ -193,6 +193,14 @@ supervise_container() { # DIR
     CYM_NOPTY=1 cym exec "$HOST" sh $HOSTSH run "$NAME" "$port" </dev/null >> "$P/console.log" 2>&1
     rc=$?
     kill $probe 2>/dev/null
+    # cym snapshot rollback holds the personality down while it reverts the
+    # disk (see /usr/libexec/cymira/snapshot).
+    if [ -e "$P/hold" ]; then
+      echo stopped > "$P/state"; log "$NAME: held for maintenance"
+      while [ -e "$P/hold" ]; do sleep 1; done
+      reboots=0
+      continue
+    fi
     echo stopped > "$P/state"
     [ -e $RUN/shutting-down ] && return
     log "$NAME: container exited (rc=$rc), restarting in 5s"

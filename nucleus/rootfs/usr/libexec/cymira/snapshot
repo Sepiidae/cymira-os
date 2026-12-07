@@ -1,0 +1,104 @@
+#!/bin/sh
+# cym snapshot list|create|rollback|delete PERSONALITY [TAG]
+#
+# Disk snapshots of a personality, kept inside its qcow2 disk in the store.
+# create:   live, through the QEMU monitor (snapshot_blkdev_internal), after
+#           asking the guest to sync. The VM keeps running.
+# rollback: holds the personality down (cymd waits while $P/hold exists),
+#           shuts it down cleanly, reverts the disk with qemu-img and lets
+#           cymd boot it again.
+# Only the personality's own disk is captured: /home is shared and is not.
+# Container personalities live on their host's disk; snapshot the host.
+# Runs in the nucleus as root (cym exec nucleus).
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+RUN=/run/cymira
+. /etc/cymira/nucleus.conf
+
+die() { echo "snapshot: $*" >&2; exit 1; }
+usage() { die "usage: cym snapshot list|create|rollback|delete PERSONALITY [TAG]"; }
+
+op=$1 name=$2 tag=$3
+[ -n "$op" ] && [ -n "$name" ] || usage
+case "$name" in */*|.*) die "invalid personality '$name'" ;; esac
+dir=$STORE/personalities/$name
+P=$RUN/personalities/$name
+[ -f "$dir/personality.conf" ] || die "no personality '$name'"
+TYPE= DISK= DISK_FORMAT=raw
+. "$dir/personality.conf"
+case "$TYPE" in
+  container) die "$name is a container; snapshot its host personality instead" ;;
+  linux-vm|bsd-vm|windows-vm) ;;
+  *) die "$name ($TYPE) has no disk to snapshot" ;;
+esac
+[ "$DISK_FORMAT" = qcow2 ] || die "$name's disk is $DISK_FORMAT; snapshots need qcow2"
+disk=$dir/$DISK
+if [ "$op" != list ]; then
+  case "$tag" in ''|-*|*[!A-Za-z0-9._-]*) die "invalid tag '$tag' (use A-Z a-z 0-9 . _ -)" ;; esac
+fi
+
+state() { cat "$P/state" 2>/dev/null; }
+running() { case "$(state)" in up|booting|provisioning) return 0 ;; esac; return 1; }
+monitor() { # HMP command; prints QEMU's reply (minus banner and echo)
+  echo "$1" | socat -t 5 - UNIX-CONNECT:"$P/monitor.sock" 2>&1 |
+    tr -d '\r' | grep -v -e '^QEMU .* monitor' -e '^(qemu)' -e "^$1\$" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' | grep -v '^$'
+}
+has_tag() { qemu-img snapshot -U -l "$disk" | awk 'NR>2 {print $2}' | grep -qx "$1"; }
+
+case "$op" in
+  list)
+    qemu-img snapshot -U -l "$disk"
+    ;;
+  create)
+    has_tag "$tag" && die "$name already has a snapshot '$tag'"
+    if running; then
+      # Flush the guest's caches first: the snapshot is crash-consistent.
+      CYMIRA_DIRECT=$(cat "$P/addr") CYM_NOPTY=1 timeout 30 cym exec "$name" sync </dev/null >/dev/null 2>&1
+      out=$(monitor "snapshot_blkdev_internal disk0 $tag")
+      [ -z "$out" ] || die "$out"
+    else
+      qemu-img snapshot -c "$tag" "$disk" || exit 1
+    fi
+    has_tag "$tag" || die "snapshot '$tag' was not recorded"
+    echo "$name: snapshot '$tag' created"
+    ;;
+  delete)
+    has_tag "$tag" || die "$name has no snapshot '$tag'"
+    if running; then
+      out=$(monitor "snapshot_delete_blkdev_internal disk0 $tag")
+      [ -z "$out" ] || die "$out"
+    else
+      qemu-img snapshot -d "$tag" "$disk" || exit 1
+    fi
+    echo "$name: snapshot '$tag' deleted"
+    ;;
+  rollback)
+    has_tag "$tag" || die "$name has no snapshot '$tag'"
+    [ "$name" = "$(sed -n 's/^PRIMARY=//p' /etc/cymira/nucleus.conf)" ] &&
+      [ -z "$CYMIRA_FORCE" ] &&
+      die "$name hosts the console session; rolling it back ends the session (CYMIRA_FORCE=1 to do it anyway)"
+    : > "$P/hold"
+    trap 'rm -f "$P/hold"' EXIT
+    was=$(state)
+    if running; then
+      echo "$name: shutting down"
+      CYMIRA_DIRECT=$(cat "$P/addr") CYM_NOPTY=1 timeout 10 cym exec "$name" $(cat "$P/shutdown") \
+        </dev/null >/dev/null 2>&1 &
+      i=0
+      while [ "$(state)" != stopped ] && [ $i -lt 60 ]; do
+        [ $i = 30 ] && monitor system_powerdown >/dev/null
+        sleep 1; i=$((i+1))
+      done
+      [ "$(state)" = stopped ] || { monitor quit >/dev/null; sleep 2; }
+      [ "$(state)" = stopped ] || die "$name did not stop"
+    fi
+    qemu-img snapshot -a "$tag" "$disk" || die "revert failed"
+    sync
+    rm -f "$P/hold"
+    case "$was" in up|booting|provisioning) ;; *) echo "$name: rolled back to '$tag'"; exit 0 ;; esac
+    echo "$name: rolled back to '$tag'; booting"
+    i=0
+    while [ "$(state)" != up ] && [ $i -lt 600 ]; do sleep 1; i=$((i+1)); done
+    echo "$name: $(state)"
+    ;;
+  *) usage ;;
+esac
