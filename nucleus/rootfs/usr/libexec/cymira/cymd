@@ -246,14 +246,14 @@ supervise() { # DIR
     publish_routes "$NAME" "$PRIORITY"
   fi
   while :; do
-    if [ "$ONDEMAND" = 1 ]; then
+    if [ "$ONDEMAND" = 1 ] && [ "$(cat "$P/state" 2>/dev/null)" != provisioning ]; then
       echo ondemand > "$P/state"
       log "$NAME: on demand; waiting for first use"
       # Blocks until portd opens the FIFO and writes a byte.
       read -r _ < "$P/wake"
       log "$NAME: woken by first use"
     fi
-    echo booting > "$P/state"
+    [ "$(cat "$P/state" 2>/dev/null)" = provisioning ] || echo booting > "$P/state"
     log "$NAME: booting ($TYPE, $ACCEL, ${MEM}M, agent=$AGENT)"
     (
       # readiness probe: the agent answers once the personality is up
@@ -261,6 +261,15 @@ supervise() { # DIR
       while [ $i -lt 1800 ]; do
         # shellcheck disable=SC2086
         if probe_env CYM_NOPTY=1 cym exec "$NAME" $PROBE </dev/null >/dev/null 2>&1; then
+          # FreeBSD's first boot runs while /firstboot exists; if the agent
+          # already answers then, the personality isn't ready yet. Hold it
+          # in "provisioning" until rc removes the flag.
+          if [ "$TYPE" = bsd-vm ] &&
+             probe_env CYM_NOPTY=1 cym exec "$NAME" test -e /firstboot </dev/null >/dev/null 2>&1; then
+            [ "$(cat "$P/state")" = provisioning ] ||
+              { echo provisioning > "$P/state"; log "$NAME: provisioning (first boot)"; }
+            sleep 5; i=$((i+5)); continue
+          fi
           admit "$NAME"
           echo up > "$P/state"; log "$NAME: up after ${i}s"
           publish_routes "$NAME" "$PRIORITY"
@@ -279,8 +288,21 @@ supervise() { # DIR
     fi
     rc=$?
     kill $probe 2>/dev/null
+    [ -e $RUN/shutting-down ] && { echo stopped > "$P/state"; log "$NAME: stopped for machine shutdown"; return; }
+    # A clean guest reboot (QEMU runs with -no-reboot, so it exits 0) before
+    # the personality ever came up is first-boot provisioning, e.g. FreeBSD's
+    # pkg base upgrade, which reboots before our agent even starts. Restart
+    # at once in "provisioning" so users never see it "stop" (#15). Capped,
+    # so a guest that keeps rebooting still falls through to "stopped".
+    st=$(cat "$P/state")
+    if [ "$rc" = 0 ] && [ "$st" != up ] && [ "${reboots:-0}" -lt 3 ]; then
+      reboots=$((${reboots:-0} + 1))
+      echo provisioning > "$P/state"
+      log "$NAME: provisioning: guest rebooted before coming up; restarting"
+      continue
+    fi
+    [ "$st" = up ] && reboots=0
     echo stopped > "$P/state"
-    [ -e $RUN/shutting-down ] && { log "$NAME: stopped for machine shutdown"; return; }
     if [ "$ONDEMAND" = 1 ]; then
       log "$NAME: stopped (rc=$rc); back to on demand"
       sleep 1

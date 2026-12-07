@@ -23,7 +23,7 @@ while pgrep -f qemu-system >/dev/null && [ $i -lt 90 ]; do
     [ "$name" = nucleus ] && continue
     case "$(cat "$P/state" 2>/dev/null)" in
       up) ask "$name" "$P" ;;
-      booting)   # the agent may already answer before cymd marked it up
+      booting|provisioning)   # the agent may already answer before cymd marked it up
         CYMIRA_DIRECT=$(cat "$P/addr") CYM_NOPTY=1 timeout 2 cym exec "$name" true </dev/null >/dev/null 2>&1 &&
           ask "$name" "$P" ;;
     esac
