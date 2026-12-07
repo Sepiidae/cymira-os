@@ -4,7 +4,7 @@
 ::respawn:/usr/bin/cym portd -t 5554
 # The nucleus's own agent: machine-level operations (poweroff, reboot) that
 # personalities request via `cym exec nucleus ...`. Reached only through portd.
-::respawn:/usr/bin/cym agent -v 0 -u /run/cymira/nucleus.sock -r none
+::respawn:/usr/bin/cym agent -v 0 -u /run/cymira/nucleus.sock -r none -l none
 ::respawn:/usr/libexec/cymira/cymd
 ::respawn:/usr/libexec/cymira/portroute
 ::respawn:/usr/libexec/cymira/session

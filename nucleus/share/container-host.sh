@@ -42,7 +42,7 @@ case "$cmd" in
       --clearenv \
       --setenv PATH /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/run/cymira/bin \
       --setenv HOME /home/root \
-      /usr/bin/cym agent -v "$port" -t "$port" ;;
+      /usr/bin/cym agent -v "$port" -t "$port" -l none ;;   # host's netns: its agent forwards localhost
   *)
     echo "usage: container-host.sh exists|create|run NAME [PORT]" >&2; exit 2 ;;
 esac

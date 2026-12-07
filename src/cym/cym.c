@@ -57,6 +57,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 #include <dirent.h>
 #include <fnmatch.h>
@@ -732,18 +733,111 @@ static void relay_session(int c) {
 	_exit(0);
 }
 
+/* ---------- localhost forwarder: one loopback for the whole machine ----------
+ * A server that another personality serves at machine:PORT (registry
+ * $RUN/ports/PORT -> owner, kept by the nucleus's portroute) is made
+ * reachable at 127.0.0.1:PORT here too: listen on loopback and relay to the
+ * machine address (the nucleus, where the port route lives). Ports this
+ * personality serves itself, or any port already bound here, are left alone.
+ * Runs as a child of the agent and exits when the agent does (pipe EOF). */
+#define FWD_MAX 64
+static int fwd_listen(unsigned port) {
+	int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0) return -1;
+	/* No SO_REUSEADDR: never shadow a local server on the same port. */
+	struct sockaddr_in sa = {0};
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons((uint16_t)port);
+	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (bind(fd, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(fd, 64) < 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+__attribute__((noreturn)) static void localfwd(const char *target, int parent) {
+	struct fwd { unsigned port; int fd; } fw[FWD_MAX];
+	int nfw = 0;
+	char self[256] = "", path[512];
+	time_t scanned = 0;
+	for (;;) {
+		if (time(NULL) - scanned >= 2) {
+			scanned = time(NULL);
+			/* Our own name: first line of the token cymd delivers. */
+			if (!*self && read_file("/run/cymira-token", self, sizeof self) == 0) {
+				char *nl = strchr(self, '\n');
+				if (nl) *nl = 0;
+			}
+			unsigned want[FWD_MAX];
+			int nw = 0;
+			snprintf(path, sizeof path, "%s/ports", run_dir());
+			DIR *d = opendir(path);
+			struct dirent *e;
+			while (d && (e = readdir(d)) && nw < FWD_MAX) {
+				char *end, owner[256];
+				unsigned long port = strtoul(e->d_name, &end, 10);
+				if (*end || !port || port > 65535) continue;
+				snprintf(path, sizeof path, "%s/ports/%s", run_dir(), e->d_name);
+				if (read_file(path, owner, sizeof owner) < 0) continue;
+				char *nl = strchr(owner, '\n');
+				if (nl) *nl = 0;
+				if (*self && !strcmp(owner, self)) continue;
+				want[nw++] = (unsigned)port;
+			}
+			if (d) closedir(d);
+			for (int i = 0; i < nfw; i++) { /* drop routes that went away */
+				int keep = 0;
+				for (int j = 0; j < nw; j++) keep |= want[j] == fw[i].port;
+				if (!keep) {
+					close(fw[i].fd);
+					fw[i--] = fw[--nfw];
+				}
+			}
+			for (int j = 0; j < nw && nfw < FWD_MAX; j++) { /* add new ones */
+				int have = 0;
+				for (int i = 0; i < nfw; i++) have |= fw[i].port == want[j];
+				if (have) continue;
+				int fd = fwd_listen(want[j]);
+				if (fd >= 0) fw[nfw++] = (struct fwd){want[j], fd};
+			}
+		}
+		struct pollfd p[FWD_MAX + 1];
+		p[0] = (struct pollfd){parent, POLLIN, 0};
+		for (int i = 0; i < nfw; i++) p[i + 1] = (struct pollfd){fw[i].fd, POLLIN, 0};
+		if (poll(p, (nfds_t)nfw + 1, 1000) < 0) continue;
+		if (p[0].revents) _exit(0); /* the agent is gone */
+		for (int i = 0; i < nfw; i++) {
+			if (!(p[i + 1].revents & POLLIN)) continue;
+			int c = accept4(fw[i].fd, NULL, NULL, SOCK_CLOEXEC);
+			if (c < 0) continue;
+			if (fork() == 0) {
+				for (int k = 0; k < nfw; k++) close(fw[k].fd);
+				close(parent);
+				char addr[300];
+				snprintf(addr, sizeof addr, "tcp:%s:%u", target, fw[i].port);
+				int t = connect_addr(addr);
+				if (t >= 0) splice_fds(c, t);
+				_exit(0);
+			}
+			close(c);
+		}
+	}
+}
+
 __attribute__((noreturn)) static int agent_main(int argc, char **argv) {
 	unsigned vport = CYM_DEFAULT_PORT, tport = 0;
-	const char *upath = NULL, *rpath = CYM_RELAY_PATH;
+	const char *upath = NULL, *rpath = CYM_RELAY_PATH, *fwd = "10.0.2.2";
 	int opt;
-	while ((opt = getopt(argc, argv, "v:t:u:a:r:")) != -1) {
+	while ((opt = getopt(argc, argv, "v:t:u:a:r:l:")) != -1) {
 		if (opt == 'r') rpath = strcmp(optarg, "none") ? optarg : NULL;
+		else if (opt == 'l') fwd = strcmp(optarg, "none") ? optarg : NULL;
 		else if (opt == 'v') vport = (unsigned)atoi(optarg);
 		else if (opt == 't') tport = (unsigned)atoi(optarg);
 		else if (opt == 'u') upath = optarg;
 		else if (opt == 'a' && agent_nallow < 8 && inet_pton(AF_INET, optarg, &agent_allow[agent_nallow]) == 1)
 			agent_nallow++;
-		else die("usage: cym agent [-v VSOCK_PORT|0] [-t TCP_PORT] [-u UNIX_PATH] [-a ALLOWED_TCP_PEER]... [-r RELAY_PATH|none]");
+		else die("usage: cym agent [-v VSOCK_PORT|0] [-t TCP_PORT] [-u UNIX_PATH] [-a ALLOWED_TCP_PEER]... [-r RELAY_PATH|none] [-l MACHINE_ADDR|none]");
 	}
 	if (agent_nallow == 0) {
 		inet_pton(AF_INET, "10.0.2.2", &agent_allow[0]);
@@ -785,6 +879,18 @@ __attribute__((noreturn)) static int agent_main(int argc, char **argv) {
 	sa.sa_flags = SA_NOCLDWAIT;
 	sigaction(SIGCHLD, &sa, NULL);
 	signal(SIGPIPE, SIG_IGN);
+	if (fwd) {
+		int pp[2];
+		if (pipe(pp) == 0) {
+			if (fork() == 0) {
+				close(pp[1]);
+				for (int j = 0; j < n; j++) close(lfd[j]);
+				localfwd(fwd, pp[0]);
+			}
+			close(pp[0]);
+			fcntl(pp[1], F_SETFD, FD_CLOEXEC);
+		}
+	}
 
 	for (;;) {
 		struct pollfd p[4];

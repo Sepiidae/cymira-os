@@ -166,6 +166,16 @@ a port, and nucleus/agent ports are reserved. Routes are listed in
 so their servers route through the host VM. Loopback-only listeners stay
 private.
 
+One loopback, too: each guest agent forks a small forwarder that watches
+`/run/cymira/ports` and listens on `127.0.0.1:PORT` for every port **another**
+personality serves, relaying to the machine address (`10.0.2.2:PORT`). So
+`curl localhost:8080` in Alpine reaches a server running in FreeBSD. The
+forwarder never takes a port that is already bound locally (no
+`SO_REUSEADDR`), skips the personality's own ports (it knows its name from
+`/run/cymira-token`), and drops a forward when the route goes away. Container
+agents and the nucleus agent run with `-l none`: containers share their
+host's loopback, and the nucleus has the routes themselves.
+
 From inside a personality the machine is `10.0.2.2`. In development,
 `CYMIRA_FWD="8080 2222" make run` forwards those ports from the
 workstation to the machine.

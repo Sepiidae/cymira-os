@@ -169,6 +169,8 @@ PORT_CHECKS = [
      "i=0; until [ -f /run/cymira/ports/8081 ] || [ $i -ge 30 ]; do sleep 1; i=$((i+1)); done; cat /run/cymira/ports/8081",
      r"^freebsd$", "ports: FreeBSD listener gets a machine port route"),
     ("nc -w 5 10.0.2.2 8081 </dev/null", r"hello-from-freebsd", "ports: Alpine reaches it at the machine address"),
+    # One loopback: the agent's forwarder serves other personalities' ports on 127.0.0.1.
+    ("sleep 3; nc -w 5 127.0.0.1 8081 </dev/null", r"hello-from-freebsd", "ports: Alpine reaches FreeBSD's server at localhost"),
 ]
 PORT_CLOSE_CHECK = ("cym exec freebsd sh -c 'pkill -f hello-from-freebsd; pkill -f \"nc -N -l 8081\"'; "
                     "i=0; while [ -f /run/cymira/ports/8081 ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done; "

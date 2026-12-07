@@ -14,7 +14,8 @@ echo demo > $CYMIRA_RUN/routes/uname
 mkdir -p /run/cymira-priv/tokens
 printf 'demo\nsecret-token\n' > /run/cymira-token; chmod 600 /run/cymira-token
 echo secret-token > /run/cymira-priv/tokens/demo
-$CYM agent -v 0 -t 15555 -a 127.0.0.1 2>/dev/null & A=$!
+# -l: the localhost forwarder's machine address (10.0.2.2 in a guest).
+$CYM agent -v 0 -t 15555 -a 127.0.0.1 -l 127.0.0.2 2>/dev/null & A=$!
 export CYM_POLICY=$T/policy
 $CYM portd -v 0 -t 15554 2>/dev/null & P=$!
 trap 'kill $A $P 2>/dev/null; rm -rf $T' EXIT
@@ -64,6 +65,18 @@ echo 'deny anonymous *' > $CYM_POLICY
 check "policy: unauthenticated caller denied" "denied" "$($CYM exec demo true 2>&1 | grep -o denied)"
 rm -f $CYM_POLICY
 check "direct to agent" "direct" "$(CYMIRA_DIRECT=tcp:127.0.0.1:15555 $CYM exec any echo direct)"
+# Localhost (roadmap M2): a port another personality serves (registry
+# ports/PORT -> owner) is reachable at 127.0.0.1:PORT; our own ports are not.
+mkdir -p $CYMIRA_RUN/ports
+socat TCP-LISTEN:15580,bind=127.0.0.2,reuseaddr,fork SYSTEM:'echo hi-from-other' & S=$!
+echo other > $CYMIRA_RUN/ports/15580
+echo demo > $CYMIRA_RUN/ports/15581
+sleep 3
+check "localhost: other personality's port" "hi-from-other" "$(socat -T 3 - TCP:127.0.0.1:15580 2>&1)"
+check "localhost: own port not forwarded" "refused" "$(socat -T 3 - TCP:127.0.0.1:15581 2>&1 | grep -o -i refused | head -1 | tr A-Z a-z)"
+rm $CYMIRA_RUN/ports/15580; sleep 3
+check "localhost: forward removed with the route" "refused" "$(socat -T 3 - TCP:127.0.0.1:15580 2>&1 | grep -o -i refused | head -1 | tr A-Z a-z)"
+kill $S
 # On-demand: portd wakes the supervisor through the FIFO and holds the client
 # until state is "up" (a stand-in for cymd does the boot here).
 OD=$CYMIRA_RUN/personalities/od
