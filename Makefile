@@ -4,7 +4,7 @@
 #   make all            build everything (inside the container)
 #   make docker-disk    out/cymira-disk.img: UEFI-bootable disk (CYMIRA_DISK=1 make run)
 #   make docker-windows WINDOWS_ISO=/path.iso
-#                       opt-in Windows personality (x86_64; see docs/WINDOWS.md)
+#                       opt-in Windows personality (x86_64 or aarch64; docs/WINDOWS.md)
 IMAGE   ?= cymira-os$(if $(PLATFORM),-$(subst /,-,$(PLATFORM)))
 PLATFORM?=
 OUT     ?= $(CURDIR)/out
@@ -55,22 +55,35 @@ docker-build: docker-image
 docker-disk: docker-build
 	docker run --rm $(if $(PLATFORM),--platform $(PLATFORM)) -e DISK_CONSOLE -e DISK_CMDLINE -v $(OUT):/src/out $(IMAGE) make disk
 
-# Windows needs mingw-w64 (x86_64-only in Alpine) and an x86_64 nucleus, so
-# these always use an amd64 container. Pass /dev/kvm through when there is one.
+# The Windows agent needs mingw-w64, which Alpine has for x86_64 only, so it
+# is always built in an amd64 container; Windows on Arm runs it emulated.
 docker-cym-win: PLATFORM = linux/amd64
 docker-cym-win: docker-image
 	mkdir -p $(OUT)
 	docker run --rm --platform $(PLATFORM) -v $(OUT):/src/out $(IMAGE) make cym-win
 
-docker-windows: PLATFORM = linux/amd64
+# The Windows personality is built for the ISO's arch (WINDOWS_ARCH, guessed
+# from the file name), in a container of that arch (its nucleus must match).
+# On macOS the install itself runs on the host, with HVF, when Homebrew's
+# qemu can run that arch natively (WINDOWS_INSTALL_HOST=0 to keep it in the
+# container). Elsewhere /dev/kvm is passed through when there is one.
+# The last step is privileged: build-store.sh loop-mounts the store to copy
+# the >2 GiB Windows disk (e2fsprogs' debugfs/mkfs -d corrupt such files).
+WINDOWS_ARCH ?= $(if $(or $(findstring arm64,$(WINDOWS_ISO)),$(findstring aarch64,$(WINDOWS_ISO)),$(findstring ARM64,$(WINDOWS_ISO))),aarch64,x86_64)
+HOST_ARCH := $(subst arm64,aarch64,$(shell uname -m))
+WINDOWS_INSTALL_HOST ?= $(if $(and $(filter Darwin,$(shell uname -s)),$(filter $(WINDOWS_ARCH),$(HOST_ARCH)),$(shell command -v qemu-system-$(WINDOWS_ARCH))),1,0)
+docker-windows: PLATFORM = $(if $(filter aarch64,$(WINDOWS_ARCH)),linux/arm64,linux/amd64)
 docker-windows: docker-image
 	@test -f "$(WINDOWS_ISO)" || { echo "usage: make docker-windows WINDOWS_ISO=/path/to/windows.iso"; exit 1; }
 	mkdir -p $(OUT)
-	docker run --rm --platform $(PLATFORM) $(if $(wildcard /dev/kvm),--device /dev/kvm) \
-	  -v $(OUT):/src/out -v $(abspath $(WINDOWS_ISO)):/windows.iso:ro \
-	  -e WINDOWS_ISO=/windows.iso -e STORE_SIZE=$(or $(STORE_SIZE),64G) \
-	  $(foreach v,$(filter WINDOWS_% VIRTIO_WIN_% WINFSP_%,$(.VARIABLES)),$(if $(filter-out WINDOWS_ISO,$(v)),-e $(v)=$($(v)))) \
-	  $(IMAGE) make windows all
+	$(MAKE) docker-cym-win
+	$(if $(filter 1,$(WINDOWS_INSTALL_HOST)),$(WINDOWS_DOCKER) -e WINDOWS_INSTALL_HOST=1 $(IMAGE) make windows)
+	$(if $(filter 1,$(WINDOWS_INSTALL_HOST)),test -f $(OUT)/store/personalities/windows/disk.qcow2 || test -f $(OUT)/cache/windows-install/installed || personalities/windows/install.sh $(OUT)/cache/windows-install "$(abspath $(WINDOWS_ISO))")
+	$(WINDOWS_DOCKER) --privileged -v "$(abspath $(WINDOWS_ISO))":/windows.iso:ro -e WINDOWS_ISO=/windows.iso \
+	  -e STORE_SIZE=$(or $(STORE_SIZE),64G) -e REIMAGE $(IMAGE) make windows all
+WINDOWS_DOCKER = docker run --rm --platform $(PLATFORM) \
+	  $(if $(filter 0,$(WINDOWS_INSTALL_HOST)),$(if $(wildcard /dev/kvm),--device /dev/kvm)) -v $(OUT):/src/out \
+	  $(foreach v,$(filter WINDOWS_% VIRTIO_WIN_% WINFSP_%,$(.VARIABLES)),$(if $(filter-out WINDOWS_ISO WINDOWS_ARCH WINDOWS_INSTALL_HOST WINDOWS_DOCKER,$(v)),-e $(v)=$($(v))))
 
 docker-run: docker-image
 	docker run --rm -it $(if $(PLATFORM),--platform $(PLATFORM)) -v $(OUT):/src/out $(IMAGE) scripts/run.sh

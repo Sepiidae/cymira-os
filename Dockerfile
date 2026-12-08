@@ -12,8 +12,8 @@ RUN apk add --no-cache \
         apk-tools kmod busybox-static zstd xorriso e2fsprogs-extra \
         ukify systemd-efistub sgdisk mtools dosfstools
 # mingw-w64 cross-compiles the Windows guest agent (src/cym/cym_win.c).
-# Alpine only packages it for x86_64, which is also the only Windows guest
-# arch supported so far (docs/WINDOWS.md).
+# Alpine only packages it for x86_64; Windows on Arm guests run that x64 build
+# under emulation (docs/WINDOWS.md).
 RUN if [ "$(uname -m)" = x86_64 ]; then apk add --no-cache mingw-w64-gcc; fi
 
 WORKDIR /src

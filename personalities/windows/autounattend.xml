@@ -4,7 +4,12 @@
   @PLACEHOLDERS@ and puts this file at the root of the "CYMIRA" setup ISO,
   next to \cymira\{setup.cmd,cym-agent.exe,winfsp.msi,drivers\}.
   The setup ISO's drive letter isn't known in advance, so driver paths and the
-  first-logon command try D: to I:.
+  specialize command try D: to I:.
+  Provisioning runs from SetupComplete.cmd (as SYSTEM, after OOBE, before the
+  first logon) and finish.cmd (a SYSTEM task at the first logon), not from
+  FirstLogonCommands, which Windows 11 build 26300 didn't run. The account's
+  <Group> isn't applied either (user and computer are both named cymira);
+  finish.cmd adds the user to Administrators.
 -->
 <unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
   <settings pass="windowsPE">
@@ -68,6 +73,16 @@
       <ComputerName>cymira</ComputerName>
       <TimeZone>@TIMEZONE@</TimeZone>
     </component>
+    <!-- stage.cmd registers setup.cmd as %WINDIR%\Setup\Scripts\SetupComplete.cmd.
+         No for-loop: each missing drive just fails and || tries the next. -->
+    <component name="Microsoft-Windows-Deployment" processorArchitecture="@ARCH@" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <RunSynchronous>
+        <RunSynchronousCommand wcm:action="add">
+          <Order>1</Order>
+          <Path>cmd /c D:\cymira\stage.cmd || E:\cymira\stage.cmd || F:\cymira\stage.cmd || G:\cymira\stage.cmd || H:\cymira\stage.cmd || I:\cymira\stage.cmd</Path>
+        </RunSynchronousCommand>
+      </RunSynchronous>
+    </component>
   </settings>
   <settings pass="oobeSystem">
     <component name="Microsoft-Windows-International-Core" processorArchitecture="@ARCH@" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
@@ -96,22 +111,15 @@
           </LocalAccount>
         </LocalAccounts>
       </UserAccounts>
-      <!-- Auto-logon: there is always a desktop session (for RemoteApp GUI
-           windows later). The cym agent itself is a service and doesn't need it. -->
+      <!-- Auto-logon, once: the first logon runs finish.cmd, which then turns
+           auto-logon off (RemoteApp windows need the user logged off at the
+           console). The cym agent itself is a service and doesn't need it. -->
       <AutoLogon>
         <Enabled>true</Enabled>
         <Username>@USER@</Username>
         <Password><Value>@PASSWORD@</Value><PlainText>true</PlainText></Password>
         <LogonCount>999999</LogonCount>
       </AutoLogon>
-      <FirstLogonCommands>
-        <SynchronousCommand wcm:action="add">
-          <Order>1</Order>
-          <Description>Cymira provisioning (agent service, drivers, WinFsp)</Description>
-          <CommandLine>cmd /c for %d in (D E F G H I) do @if exist %d:\cymira\setup.cmd %d:\cymira\setup.cmd</CommandLine>
-          <RequiresUserInput>false</RequiresUserInput>
-        </SynchronousCommand>
-      </FirstLogonCommands>
     </component>
   </settings>
 </unattend>

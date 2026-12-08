@@ -15,8 +15,19 @@ ARCH=$(uname -m)
 if [ -e /dev/kvm ]; then ACCEL=kvm; CPU=host; else ACCEL=tcg; CPU=max; fi
 # cymira.accel=tcg forces emulation, e.g. when the nucleus itself runs under
 # TCG: x86 TCG emulates SVM, so /dev/kvm appears but nested KVM crashes.
+# cymira.hostvm=windows[,NAME...] (set by run.sh on macOS only): the host runs
+# these personalities' VMs beside the nucleus, because nested under HVF they
+# are far too slow. cymd still supervises them: it reaches the host through
+# two QEMU guestfwds, 10.0.2.100:(7000+CID) to boot one (the connection stays
+# open while it runs; see scripts/hostvm.sh) and 10.0.2.100:(6000+CID) to its
+# agent. Without the flag (Linux hosts, real hardware) the nucleus runs them.
+HOSTVMS=
 for arg in $(cat /proc/cmdline); do
-  case "$arg" in cymira.accel=tcg) ACCEL=tcg; CPU=max ;; cymira.accel=kvm) ACCEL=kvm; CPU=host ;; esac
+  case "$arg" in
+    cymira.accel=tcg) ACCEL=tcg; CPU=max ;;
+    cymira.accel=kvm) ACCEL=kvm; CPU=host ;;
+    cymira.hostvm=*) HOSTVMS=$(echo "${arg#*=}" | tr , ' ') ;;
+  esac
 done
 case "$ARCH" in
   aarch64) QEMU=qemu-system-aarch64; MACHINE=virt; CONSOLE=ttyAMA0 ;;
@@ -31,8 +42,8 @@ log() { echo "cymd: $*" > /dev/kmsg; echo "$(date +%T) $*" >> $RUN/cymd.log; }
 # are lower-cased and a trailing .exe is stripped, since Windows is
 # case-insensitive and finds foo.exe when asked for foo.
 route_names() {
-  if [ -n "$ROUTES" ]; then
-    for c in $ROUTES; do echo "$c"; done | tr 'A-Z' 'a-z' | sed 's/\.exe$//'
+  if [ -n "$ROUTES$GUI_ROUTES" ]; then
+    for c in $ROUTES $GUI_ROUTES; do echo "$c"; done | tr 'A-Z' 'a-z' | sed 's/\.exe$//'
   else
     probe_env CYM_NOPTY=1 cym exec "$1" sh -c \
       'for d in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do [ -d $d ] && ls -1 $d; done' \
@@ -74,8 +85,20 @@ admit() {
     log "$1: users sync failed"
 }
 
+# GUI routes (GUI_ROUTES=, Windows): commands that are windowed programs.
+# Each is also a normal route; $RUN/gui/CMD names its owner, and a client
+# with a screen (DISPLAY/WAYLAND_DISPLAY) hands it to its local GUI handler
+# instead (see the trampoline in cym.c; Alpine's opens a RemoteApp window).
+is_gui() {
+  for g in $GUI_ROUTES; do
+    [ "$(echo "$g" | tr 'A-Z' 'a-z' | sed 's/\.exe$//')" = "$1" ] && return 0
+  done
+  return 1
+}
+
 publish_routes() { # NAME PRIORITY
   name=$1 prio=$2
+  mkdir -p "$RUN/gui"
   route_names "$name" | sort -u | while read -r c; do
       case "$c" in ''|*/*|.*|cym) continue ;; esac
       r=$RUN/routes/$c
@@ -86,6 +109,7 @@ publish_routes() { # NAME PRIORITY
       fi
       echo "$name" > "$r"
       ln -sf /usr/bin/cym "$RUN/bin/$c"
+      if is_gui "$c"; then echo "$name" > "$RUN/gui/$c"; else rm -f "$RUN/gui/$c"; fi
     done
   log "$name: published $(grep -lx "$name" $RUN/routes/* 2>/dev/null | wc -l) commands"
 }
@@ -100,7 +124,10 @@ qemu_args() {
   # Hyper-V enlightenments: Windows is much faster (and quieter) with them.
   [ "$TYPE" = windows-vm ] && [ "$ACCEL" = kvm ] && [ "$ARCH" = x86_64 ] &&
     cpu="$cpu,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time"
-  echo "-name $NAME -nodefaults -M $MACHINE -accel $ACCEL -cpu $cpu -m $MEM -smp $CPUS"
+  machine=$MACHINE
+  # Windows on Arm requires a GICv3 (QEMU's virt defaults to a GICv2).
+  [ "$TYPE" = windows-vm ] && [ "$ARCH" = aarch64 ] && machine="$machine,gic-version=3"
+  echo "-name $NAME -nodefaults -M $machine -accel $ACCEL -cpu $cpu -m $MEM -smp $CPUS"
   echo "-display none -no-reboot"
   echo "-netdev $netdev -device virtio-net-pci,netdev=n0"
   echo "-fsdev local,id=home,path=$STORE/home,security_model=passthrough"
@@ -111,6 +138,14 @@ qemu_args() {
   echo "-serial file:$P/console.log -monitor unix:$P/monitor.sock,server,nowait"
   echo "-drive file=$dir/$DISK,if=virtio,format=$DISK_FORMAT,cache=writeback,id=disk0"
   [ "$AGENT" = vsock ] && echo "-device vhost-vsock-pci,guest-cid=$CID"
+  # GUI=1: this personality owns the machine's screen (#8). A 2D virtio-gpu
+  # plus keyboard and tablet, served by QEMU's VNC on the nucleus's :0
+  # (port 5900; run.sh forwards it to the host). One personality only.
+  [ -n "$VNC" ] && echo "-vnc $VNC"
+  if [ "$GUI" = 1 ]; then
+    echo "-device virtio-gpu-pci -device virtio-keyboard-pci -device virtio-tablet-pci"
+    echo "-vnc :0"
+  fi
   case "$TYPE" in
     linux-vm)
       echo "-kernel $STORE/kernel/vmlinuz -initrd $STORE/kernel/guest-boot.cpio.gz"
@@ -212,8 +247,10 @@ supervise() { # DIR
   dir=$1
   NAME= TYPE=linux-vm DISK=rootfs.img DISK_FORMAT=raw SEED= MEM=512 CPUS=1 CID= AGENT=vsock
   PRIORITY=50 EXTRA_ARGS= ROUTES= ONDEMAND=0 PROBE=true HOST=alpine ROOTFS=rootfs.tar.gz
-  SHUTDOWN=
+  SHUTDOWN= GUI=0 VNC= GUI_ROUTES= PORTS=
   . "$dir/personality.conf"
+  HOSTVM=0
+  case " $HOSTVMS " in *" $NAME "*) [ "$TYPE" = windows-vm ] && HOSTVM=1 AGENT=tcp ;; esac
   # How the nucleus asks this personality to power off cleanly (see shutdown).
   if [ -z "$SHUTDOWN" ]; then
     case "$TYPE" in
@@ -229,6 +266,11 @@ supervise() { # DIR
   echo "$TYPE" > "$P/type"
   echo "$SHUTDOWN" > "$P/shutdown"
   echo "$CID" > "$P/cid"
+  # PORTS=: TCP ports a guest that can't be asked (Windows) serves; portroute
+  # routes them while it is up. hostvm: the host runs its VM (portroute
+  # reaches those ports through run.sh's guestfwds, not a QEMU monitor).
+  if [ -n "$PORTS" ]; then echo "$PORTS" > "$P/ports"; else rm -f "$P/ports"; fi
+  if [ "$HOSTVM" = 1 ]; then : > "$P/hostvm"; else rm -f "$P/hostvm"; fi
   if [ "$TYPE" = container ]; then supervise_container "$dir"; return; fi
   # Some kernels (Alpine x86_64 linux-virt) lack vhost_vsock: fall back to
   # the TCP transport, which every agent also listens on.
@@ -240,12 +282,13 @@ supervise() { # DIR
     vsock) echo "vsock:$CID:5555" > "$P/addr" ;;
     tcp)   echo "tcp:127.0.0.1:$((6000 + CID))" > "$P/addr" ;;
   esac
+  [ "$HOSTVM" = 1 ] && echo "tcp:10.0.2.100:$((6000 + CID))" > "$P/addr"
   echo "$PRIORITY" > "$P/priority"
   echo "$TYPE" > "$P/type"
   case "$TYPE" in linux-vm|bsd-vm|windows-vm) ;; *)
     log "$NAME: unsupported type $TYPE"; echo unsupported > "$P/state"; return ;;
   esac
-  if [ "$ONDEMAND" = 1 ] && [ -z "$ROUTES" ]; then
+  if [ "$ONDEMAND" = 1 ] && [ -z "$ROUTES$GUI_ROUTES" ]; then
     log "$NAME: ONDEMAND=1 needs a ROUTES= allowlist; booting it now instead"
     ONDEMAND=0
   fi
@@ -262,7 +305,11 @@ supervise() { # DIR
       log "$NAME: woken by first use"
     fi
     [ "$(cat "$P/state" 2>/dev/null)" = provisioning ] || echo booting > "$P/state"
-    log "$NAME: booting ($TYPE, $ACCEL, ${MEM}M, agent=$AGENT)"
+    if [ "$HOSTVM" = 1 ]; then
+      log "$NAME: booting on the host ($TYPE, ${MEM}M, agent=$AGENT)"
+    else
+      log "$NAME: booting ($TYPE, $ACCEL, ${MEM}M, agent=$AGENT)"
+    fi
     (
       # readiness probe: the agent answers once the personality is up
       i=0
@@ -288,7 +335,12 @@ supervise() { # DIR
       log "$NAME: agent never answered"
     ) &
     probe=$!
-    if [ "$TYPE" = linux-vm ]; then
+    if [ "$HOSTVM" = 1 ]; then
+      # The host streams the guest's console, then "cymira-hostvm-rc=N".
+      nc 10.0.2.100 $((7000 + CID)) </dev/null > "$P/console.log" 2> "$P/qemu.log"
+      rc=$(tail -c 200 "$P/console.log" | sed -n 's/^cymira-hostvm-rc=\([0-9]*\).*/\1/p' | tail -1)
+      [ -n "$rc" ] || { rc=1; log "$NAME: lost the host VM connection"; }
+    elif [ "$TYPE" = linux-vm ]; then
       $QEMU $(qemu_args "$dir") -append "console=$CONSOLE quiet cymira.root=/dev/vda" \
         > "$P/qemu.log" 2>&1
     else

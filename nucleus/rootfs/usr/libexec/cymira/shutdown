@@ -8,6 +8,9 @@ RUN=/run/cymira
 : > $RUN/shutting-down
 echo "cymira: shutting down personalities" > /dev/console
 asked=" "
+# VMs still running: QEMU here, or a host-run personality's connection
+# (cymira.hostvm, see cymd), which stays open until the host VM exits.
+vms() { pgrep -f qemu-system >/dev/null || pgrep -f '^nc 10\.0\.2\.100 ' >/dev/null; }
 ask() { # NAME DIR
   cmd=$(cat "$2/shutdown" 2>/dev/null)
   [ -n "$cmd" ] || return
@@ -16,7 +19,7 @@ ask() { # NAME DIR
   asked="$asked$1 "
 }
 i=0
-while pgrep -f qemu-system >/dev/null && [ $i -lt 90 ]; do
+while vms && [ $i -lt 90 ]; do
   for P in $RUN/personalities/*/; do
     name=$(basename "$P")
     case "$asked" in *" $name "*) continue ;; esac
@@ -35,8 +38,9 @@ for m in $RUN/personalities/*/monitor.sock; do
   [ -S "$m" ] && echo system_powerdown | socat - UNIX-CONNECT:"$m" >/dev/null 2>&1
 done
 i=0
-while pgrep -f qemu-system >/dev/null && [ $i -lt 10 ]; do sleep 1; i=$((i+1)); done
+while vms && [ $i -lt 10 ]; do sleep 1; i=$((i+1)); done
 pkill -f qemu-system
+pkill -f '^nc 10\.0\.2\.100 '   # run.sh powers host-run VMs off
 sync
 umount /home 2>/dev/null
 umount -r /cymira 2>/dev/null
