@@ -28,6 +28,12 @@ case "$cmd" in
     port=$3
     command -v bwrap >/dev/null || apk add -q bubblewrap
     mkdir -p "$R/home" "$R/run/cymira" "$R/tmp"
+    # The host's display (#8): Wayland and X11 sockets, so GUI apps in the
+    # container open on the desktop like the host's own.
+    gui=
+    for d in /run/user/0 /tmp/.X11-unix; do
+      [ -d "$d" ] && gui="$gui --bind $d $d"
+    done
     # Same identity, same /home, same registry as every other personality.
     # No network namespace: the container shares its host's network.
     # /tmp must be 1777 like a real one: apt verifies signatures as _apt.
@@ -39,6 +45,7 @@ case "$cmd" in
       --ro-bind /run/cymira /run/cymira \
       --ro-bind /run/cymira/lib/cym /usr/bin/cym \
       --ro-bind /etc/resolv.conf /etc/resolv.conf \
+      $gui \
       --unshare-pid --unshare-ipc --unshare-uts --hostname cymira \
       --die-with-parent --new-session \
       --clearenv \

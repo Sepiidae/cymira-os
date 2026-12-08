@@ -1,0 +1,24 @@
+#!/bin/sh
+# One machine: shutdown means the whole Cymira machine, like poweroff, reboot
+# and halt. Without this, `shutdown` routed to another personality's
+# (FreeBSD's) and stopped only that OS.
+#   shutdown [-h|-P|-p|-r|-H] [now|+MIN] [message]
+act=poweroff
+while getopts hPprHkc o; do
+  case $o in
+    h|P|p) act=poweroff ;;
+    r) act=reboot ;;
+    H) act=halt ;;
+    *) echo "shutdown: -$o is not supported on Cymira" >&2; exit 1 ;;
+  esac
+done
+shift $((OPTIND - 1))
+case "${1:-now}" in
+  now|+0|0) exec cym exec nucleus "$act" ;;
+  +[0-9]*)
+    min=${1#+}
+    echo "Cymira will $act in $min minute(s)"
+    ( sleep $((min * 60)); cym exec nucleus "$act" ) >/dev/null 2>&1 &
+    ;;
+  *) echo "shutdown: unsupported time '$1' (use now or +MINUTES)" >&2; exit 1 ;;
+esac

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Cymira desktop (#8): right-click the background. -->
+<openbox_menu>
+  <menu id="root-menu" label="Cymira">
+    <item label="Terminal"><action name="Execute" command="xfce4-terminal" /></item>
+    <item label="Files"><action name="Execute" command="thunar" /></item>
+    <item label="Settings"><action name="Execute" command="xfce4-settings-manager" /></item>
+    <separator />
+    <item label="Reconfigure"><action name="Reconfigure" /></item>
+    <item label="Shut down Cymira"><action name="Execute" command="poweroff" /></item>
+  </menu>
+</openbox_menu>

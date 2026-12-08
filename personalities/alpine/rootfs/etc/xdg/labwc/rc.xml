@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<!-- Cymira desktop (#8): labwc defaults, plus Super+Return for a terminal
+     and Super+E for the file manager. -->
+<labwc_config>
+  <keyboard>
+    <default />
+    <keybind key="W-Return"><action name="Execute" command="xfce4-terminal" /></keybind>
+    <keybind key="W-e"><action name="Execute" command="thunar" /></keybind>
+  </keyboard>
+</labwc_config>

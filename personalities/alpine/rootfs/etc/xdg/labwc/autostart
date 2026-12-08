@@ -1,0 +1,8 @@
+# Cymira desktop (#8): Xfce's panel on labwc, a plain background, and a
+# terminal so the machine is ready to use.
+swaybg -c '#2b303b' >/dev/null 2>&1 &
+# Menu entries for other personalities' windowed programs (Windows' notepad...).
+pkill -f /usr/libexec/cymira/gui-menu
+/usr/libexec/cymira/gui-menu >/dev/null 2>&1 &
+xfce4-panel >/dev/null 2>&1 &
+xfce4-terminal >/dev/null 2>&1 &

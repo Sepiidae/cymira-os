@@ -1,0 +1,55 @@
+#!/bin/sh
+# The machine's desktop (#8): labwc on the screen the nucleus gives this
+# personality when its personality.conf says GUI=1 (a virtio-gpu served
+# over VNC). Respawned by init if the compositor exits.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/run/cymira/bin
+LOG=/var/log/desktop.log
+
+# No screen (GUI=0): nothing to draw on. Stay put so init doesn't respawn us.
+i=0
+while [ ! -e /dev/dri/card0 ] && [ $i -lt 10 ]; do sleep 1; i=$((i+1)); done
+[ -e /dev/dri/card0 ] || exec sleep 2147483647
+
+export XDG_RUNTIME_DIR=/run/user/0
+mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+
+# udev labels the input devices (ID_INPUT_KEYBOARD, ID_INPUT_TABLET...);
+# libinput ignores any device it hasn't labelled.
+if ! pgrep -x udevd >/dev/null; then
+  udevd --daemon >>$LOG 2>&1
+  udevadm trigger --action=add
+  udevadm settle -t 10
+fi
+
+# seatd grants the compositor the DRM and input devices.
+if ! pgrep -x seatd >/dev/null; then
+  rm -f /run/seatd.sock
+  seatd -g video >>$LOG 2>&1 &
+fi
+i=0
+while [ ! -S /run/seatd.sock ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+export LIBSEAT_BACKEND=seatd
+
+# The session bus at a fixed address, so shells outside the desktop (the
+# console, cym exec) reach the same one (/etc/profile.d/cymira.sh).
+export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
+if ! pgrep -f 'dbus-daemon --session' >/dev/null; then
+  rm -f "$XDG_RUNTIME_DIR/bus"
+  dbus-daemon --session --address="$DBUS_SESSION_BUS_ADDRESS" --fork >>$LOG 2>&1
+fi
+
+# Xfce's menus show its settings tools only in an XFCE session. ENV makes
+# every interactive shell (new terminals too) read /etc/profile, so they
+# look exactly like the console: same PATH, prompt and $HOME.
+export XDG_CURRENT_DESKTOP=XFCE XDG_SESSION_TYPE=wayland ENV=/etc/profile
+# Other personalities' windowed programs get menu entries here (gui-menu).
+mkdir -p "$XDG_RUNTIME_DIR/cymira-apps/applications"
+export XDG_DATA_DIRS=$XDG_RUNTIME_DIR/cymira-apps:/usr/local/share:/usr/share
+
+# virtio-gpu here is 2D only: render on the CPU, draw the cursor ourselves
+# so it is part of the frame VNC sends.
+export WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1
+export HOME=/home/root
+cd "$HOME" 2>/dev/null || cd /
+echo "$(date +%T) starting labwc" >>$LOG
+exec labwc >>$LOG 2>&1

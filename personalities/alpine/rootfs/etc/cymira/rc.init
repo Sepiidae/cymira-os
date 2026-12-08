@@ -9,11 +9,18 @@ mount -t tmpfs -o mode=1777 tmpfs /dev/shm
 mount -t tmpfs -o mode=755 tmpfs /run
 mount -t tmpfs -o mode=1777 tmpfs /tmp
 mount -o remount,rw /
+# Display sockets live here (#8). Made now, before the Ubuntu container binds
+# them, so sockets the compositor creates later show up inside it too.
+mkdir -p /tmp/.X11-unix /run/user/0
+chmod 1777 /tmp/.X11-unix
+chmod 700 /run/user/0
 
 # Every personality presents the same machine identity.
 hostname cymira
 
 for m in vsock vmw_vsock_virtio_transport virtio_net 9pnet_virtio 9p; do modprobe -q $m; done
+# Screen and input, when the nucleus provides them (GUI=1; see /etc/cymira/desktop).
+for m in virtio-gpu virtio_input evdev; do modprobe -q $m; done
 
 ip link set lo up
 if ip link show eth0 >/dev/null 2>&1; then

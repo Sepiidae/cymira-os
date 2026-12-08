@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Shut Down Cymira
+Comment=Power off the whole machine (every personality)
+Exec=poweroff
+Icon=system-shutdown
+Categories=System;
