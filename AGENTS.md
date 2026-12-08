@@ -11,7 +11,8 @@ machine. Read `README.md`, then `docs/ARCHITECTURE.md`, before changing anything
 1. **The nucleus stays minimal.** If a feature can live in a personality or a
    container, put it there. The nucleus is busybox + QEMU + `cym`. Adding a
    package to `scripts/build-nucleus.sh` needs a reason in the PR.
-2. **The kernel is stock.** We use Alpine's `linux-virt` unmodified. No kernel patches.
+2. **The kernel is stock.** The nucleus runs Alpine's `linux-lts`, the personalities
+   `linux-virt`, both unmodified. No kernel patches.
 3. **Keep the illusion.** Anything the user can see (hostname, paths, PATH,
    prompts, exit codes) must look identical whichever personality it comes from.
 4. **One small binary for IPC.** `src/cym/cym.c` is dependency-free C99 + POSIX
@@ -49,6 +50,8 @@ module tree there; use `extract_modules` from `scripts/common.sh` into a temp di
   `cat /run/cymira/personalities/<name>/{state,console.log,qemu.log}`
 - If the primary personality fails, the console falls back to a nucleus shell.
 - Guest serial consoles are logged to `console.log`. The QEMU monitor is at `monitor.sock`.
+- On macOS, Windows runs on the host beside the nucleus (`scripts/hostvm.sh`, see
+  `docs/WINDOWS.md`): its logs and monitor are in `out/hostvm/windows/`.
 
 ## Adding a personality
 1. Create `personalities/<name>/` with `personality.conf` (unique `CID`,
@@ -58,6 +61,7 @@ module tree there; use `extract_modules` from `scripts/common.sh` into a temp di
 2. The guest must run `cym agent` (vsock 5555, or `-t` TCP), mount `cymhome`
    at `/home`, mount `cymrun` read-only at `/run/cymira`, set hostname
    `cymira`, and append `/run/cymira/bin` to the end of `PATH`.
+   Set `GUI=1` only on the one personality that owns the screen (Alpine).
 3. Add its build to the `personalities` target in the `Makefile` (or an opt-in
    target, like `windows`, if it needs user-supplied media), and extend
    `tests/boot.py` (skipping the checks when an opt-in personality isn't built).

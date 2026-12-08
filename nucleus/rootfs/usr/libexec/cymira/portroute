@@ -4,15 +4,27 @@
 # QEMU hostfwd (added/removed live through the VM's monitor). Containers
 # listen in their host's network namespace, so they route via their host.
 # Registry: /run/cymira/ports/PORT -> personality.
+#
+# Guests that can't be asked (Windows: no ports.sh) declare their ports
+# instead (PORTS= in personality.conf; cymd writes personalities/NAME/ports).
+# Those routes are private to the machine: bound to the nucleus's loopback,
+# which guests reach as 10.0.2.2 (and at 127.0.0.1 through their agent's
+# forwarder), never the nucleus's outside interface. Windows' RDP (3389) is
+# one: the desktop's RemoteApp windows connect to it (docs/WINDOWS.md). When
+# the host runs the VM (personalities/NAME/hostvm, macOS), there is no QEMU
+# monitor here: socat relays to 10.0.2.100:PORT, a guestfwd that run.sh
+# connects to the VM's unix socket for that port (scripts/hostvm.sh).
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 RUN=/run/cymira
 R=$RUN/ports
-mkdir -p $R
+H=/run/cymira-priv/portroute   # PORT -> how to undo the route
+mkdir -p $R $H
 INTERVAL=${PORTROUTE_INTERVAL:-5}
 
 # Ports the nucleus itself uses (portd, agent hostfwds) or the agents use.
 reserved() {
   [ "$1" -eq 5554 ] || [ "$1" -eq 5555 ] && return 0
+  [ "$1" -eq 5900 ] && return 0        # the GUI personality's screen (VNC, #8)
   [ "$1" -ge 5600 ] && [ "$1" -le 5699 ] && return 0
   [ "$1" -ge 6000 ] && [ "$1" -le 6099 ] && return 0
   return 1
@@ -26,6 +38,13 @@ while :; do
   for P in $RUN/personalities/*/; do
     name=$(basename "$P")
     [ "$(cat "$P/state" 2>/dev/null)" = up ] || continue
+    if [ -f "$P/ports" ]; then
+      for port in $(cat "$P/ports"); do
+        case "$port" in ''|*[!0-9]*) continue ;; esac
+        reserved "$port" || echo "$port $name"
+      done >> "$want"
+      continue
+    fi
     case "$(cat "$P/type" 2>/dev/null)" in linux-vm|bsd-vm) ;; *) continue ;; esac
     [ -S "$P/monitor.sock" ] || continue
     CYMIRA_DIRECT=$(cat "$P/addr") CYM_NOPTY=1 cym exec "$name" sh /run/cymira/lib/ports.sh \
@@ -37,17 +56,30 @@ while :; do
   # add new routes (first personality to claim a port keeps it)
   sort -n -k1,1 -s "$want" | awk '!seen[$1]++' | while read -r port name; do
     if [ -f "$R/$port" ]; then continue; fi
-    if mon "$name" "hostfwd_add n0 tcp::$port-:$port"; then
-      echo "$name" > "$R/$port"; log "machine:$port -> $name"
+    P=$RUN/personalities/$name
+    if [ -f "$P/ports" ] && [ -f "$P/hostvm" ]; then
+      socat TCP-LISTEN:$port,bind=127.0.0.1,reuseaddr,fork TCP:10.0.2.100:$port </dev/null >/dev/null 2>&1 &
+      echo "kill $!" > "$H/$port"
+    elif [ -f "$P/ports" ]; then
+      mon "$name" "hostfwd_add n0 tcp:127.0.0.1:$port-:$port" || continue
+      echo "mon $name hostfwd_remove n0 tcp:127.0.0.1:$port" > "$H/$port"
+    else
+      mon "$name" "hostfwd_add n0 tcp::$port-:$port" || continue
+      echo "mon $name hostfwd_remove n0 tcp::$port" > "$H/$port"
     fi
+    echo "$name" > "$R/$port"; log "machine:$port -> $name"
   done
   # remove routes nobody serves any more
   for f in "$R"/*; do
     [ -f "$f" ] || continue
     port=$(basename "$f") name=$(cat "$f")
     if ! grep -q "^$port $name\$" "$want"; then
-      mon "$name" "hostfwd_remove n0 tcp::$port"
-      rm -f "$f"; log "machine:$port closed ($name)"
+      read -r how a1 a2 <"$H/$port" 2>/dev/null
+      case "$how" in
+        kill) kill "$a1" 2>/dev/null ;;
+        mon)  mon "$a1" "$a2" ;;
+      esac
+      rm -f "$f" "$H/$port"; log "machine:$port closed ($name)"
     fi
   done
   rm -f "$want"

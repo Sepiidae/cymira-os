@@ -1,0 +1,14 @@
+<!DOCTYPE Menu PUBLIC "-//freedesktop//DTD Menu 1.0//EN"
+ "http://www.freedesktop.org/standards/menu-spec/menu-1.0.dtd">
+<!-- Cymira: the Windows personality's Start menu as a submenu (entries
+     written by /usr/libexec/cymira/gui-menu, Categories=X-Cymira-Windows). -->
+<Menu>
+  <Name>Applications</Name>
+  <Menu>
+    <Name>Windows</Name>
+    <Directory>cymira-windows.directory</Directory>
+    <Include>
+      <Category>X-Cymira-Windows</Category>
+    </Include>
+  </Menu>
+</Menu>

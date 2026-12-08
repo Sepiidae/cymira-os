@@ -16,6 +16,9 @@
  *   <anything else>                   trampoline: when invoked via a symlink
  *                                     named e.g. "pkg", look up the route for
  *                                     "pkg" and exec it in its personality.
+ *                                     A GUI route ($CYMIRA_RUN/gui/CMD) run
+ *                                     with a screen goes to the local GUI
+ *                                     handler instead (see gui_handoff).
  *
  * The registry is the filesystem (Mach's name server, minimally):
  *   $CYMIRA_RUN/personalities/NAME/addr   "vsock:CID:PORT" or "tcp:HOST:PORT"
@@ -284,7 +287,9 @@ static void on_winch(int s) { (void)s; got_winch = 1; }
 static void on_fwd(int s) { got_sig = s; }
 
 static const char *fwd_env[] = {"TERM", "LANG", "LC_ALL", "USER", "LOGNAME", "HOME",
-                                "COLORTERM", "CYMIRA_SESSION", NULL};
+                                "COLORTERM", "CYMIRA_SESSION",
+                                /* the desktop (#8): GUI apps open on it */
+                                "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", NULL};
 
 /* Connect to the port broker. Order: $CYMIRA_PORTD, the nucleus-local unix
  * socket, vsock to the nucleus (CID 2), then TCP to the slirp gateway (guests
@@ -1159,12 +1164,38 @@ static void usage(void) {
 	exit(2);
 }
 
+/* GUI routes ($RUN/gui/CMD -> owner; cymd writes them for GUI_ROUTES=, e.g.
+ * Windows' notepad). Run from a session with a screen (DISPLAY or
+ * WAYLAND_DISPLAY set), a windowed program is handed to this personality's
+ * GUI handler, which shows it as its own window on the desktop (Alpine's
+ * opens a RemoteApp window over RDP): GUI_HANDLER OWNER CMD [ARGS...].
+ * Without a screen or a handler, or with CYM_NOGUI set, it stays an ordinary
+ * route (the program runs in its personality, relayed like any command). */
+#define GUI_HANDLER "/usr/libexec/cymira/guiapp"
+static void gui_handoff(const char *cmd, const char *owner, int argc, char **argv) {
+	char path[512], who[256];
+	const char *d = getenv("DISPLAY"), *w = getenv("WAYLAND_DISPLAY");
+	if (getenv("CYM_NOGUI") || !((d && *d) || (w && *w))) return;
+	snprintf(path, sizeof path, "%s/gui/%s", run_dir(), cmd);
+	if (read_file(path, who, sizeof who) < 0 || strcmp(who, owner) != 0) return;
+	if (access(GUI_HANDLER, X_OK) < 0) return;
+	char **nargv = calloc((size_t)argc + 3, sizeof *nargv);
+	if (!nargv) return;
+	nargv[0] = GUI_HANDLER;
+	nargv[1] = (char *)owner;
+	nargv[2] = (char *)cmd;
+	for (int i = 1; i < argc; i++) nargv[i + 2] = argv[i];
+	execv(GUI_HANDLER, nargv);
+	free(nargv); /* exec failed: fall back to the plain route */
+}
+
 int main(int argc, char **argv) {
 	char *self = basename(argv[0]);
 	if (strcmp(self, "cym") != 0) {
 		/* trampoline mode */
 		char name[256];
 		if (lookup_route(self, name, sizeof name) < 0) die("%s: no route to any personality", self);
+		gui_handoff(self, name, argc, argv);
 		argv[0] = self;
 		return client_exec(name, argc, argv);
 	}

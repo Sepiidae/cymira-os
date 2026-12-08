@@ -4,7 +4,7 @@ GitHub issues are the source of truth; this file is a summary.
 
 ## M0: nucleus boots a personality ✅
 - [x] Multi-arch build container (arm64 / x86_64)
-- [x] Nucleus initramfs: Alpine linux-virt + busybox init + QEMU + `cym`
+- [x] Nucleus initramfs: Alpine linux-lts + busybox init + QEMU + `cym`
 - [x] Alpine Linux personality (VM, vsock agent, 9p home/registry)
 - [x] `cym` agent / portd / exec / trampoline, routes published by `cymd`
 - [x] Console lands directly in the primary personality
@@ -33,7 +33,12 @@ GitHub issues are the source of truth; this file is a summary.
 - [x] Cross-personality `localhost` (a server in FreeBSD reachable at 127.0.0.1 from Alpine): agent-side loopback forwarder
 - [x] Unified users/UIDs (`cym useradd`); identity stamped by guest relays + per-personality tokens; agents drop privileges
 - [x] Merged process view: `cym ps` / `cym kill` with machine-global PIDs (CID*1000000+pid)
-- [ ] Seamless GUI: Wayland compositor in the primary personality + waypipe from the others
+- [ ] Seamless GUI (#8): Wayland compositor in the primary personality + waypipe from the others
+  - [x] Desktop: labwc in Alpine on a virtio-gpu, served over VNC by the nucleus (`GUI=1`)
+  - [x] Xfce panel, terminal, Thunar and settings on labwc; X11 apps via Xwayland
+  - [x] Ubuntu container apps on the desktop (shared Wayland and X11 sockets)
+  - [ ] FreeBSD apps via waypipe over `cym`
+  - [ ] Bare metal: GPU to the GUI personality via VFIO (with #12)
 - [x] Persist personality changes (`apk add` survives reboot) and `cym snapshot` create/list/rollback/delete (qcow2 internal snapshots, live create)
 
 ## M3: hardening

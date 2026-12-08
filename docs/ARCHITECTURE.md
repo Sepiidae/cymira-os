@@ -20,8 +20,14 @@ possible and relies on guest OSes and containers for every real function.
 
 Linux already gives us KVM, virtio, vhost-vsock and 9p. Writing our own
 microkernel would mean writing drivers, and drivers are exactly what we're
-trying to delegate. So the nucleus is a stock Alpine `linux-virt` kernel
-(unpatched) with a userland reduced to busybox init, QEMU and `cym`. It has
+trying to delegate. So the nucleus is a stock Alpine `linux-lts` kernel
+(unpatched) with a userland reduced to busybox init, QEMU and `cym`.
+Personalities boot the smaller `linux-virt`. The nucleus needs `linux-lts`
+because `linux-virt` lacks drivers that real hardware and some guests need:
+without the Arm PMU driver (`CONFIG_ARM_PMUV3`) KVM can't give guests a PMU,
+and Windows on Arm crashes at boot without one. Its initramfs keeps only the
+modules that `linux-virt` also ships, plus their dependencies; `rc.nucleus`
+loads drivers for the devices it finds (modalias coldplug). It has
 no package manager, no login and no services. It's "minimal" by what it does,
 not by kernel size.
 
@@ -72,12 +78,23 @@ by QEMU slirp to guest port 5555.
   state reads `up`. The first command therefore just takes as long as the
   boot. When the VM powers off, `cymd` goes back to `ondemand`. The wire
   protocol is unchanged. (Suspend-when-idle is not implemented yet.)
+- `GUI_ROUTES="notepad mspaint"`: windowed programs. They are routes too,
+  and `cymd` also writes `gui/<cmd>` (the owner). The trampoline in `cym.c`
+  hands a GUI route to the caller's local handler,
+  `/usr/libexec/cymira/guiapp OWNER CMD ARGS...`, when the caller has a
+  screen (`DISPLAY` or `WAYLAND_DISPLAY` set), the handler exists, and
+  `CYM_NOGUI` is unset. Otherwise it's an ordinary route. Alpine's handler
+  opens a Windows program as a RemoteApp window (docs/WINDOWS.md).
+- `PORTS="3389"`: TCP ports a guest serves that can't be asked for them
+  (Windows has no `ports.sh`). `portroute` routes them while it is `up`,
+  bound to the nucleus's loopback only (see Port routes).
 
 ### Nucleus kernel command-line options
 
 | Option | Effect |
 |---|---|
 | `cymira.accel=tcg\|kvm` | Force the personalities' accelerator. `run.sh` passes `tcg` when the nucleus itself is emulated, because x86 TCG emulates SVM, so `/dev/kvm` appears but nested KVM crashes. |
+| `cymira.hostvm=NAME[,NAME]` | The host runs these personalities beside the nucleus (macOS only, set by `run.sh`: see [WINDOWS.md](WINDOWS.md#on-macos-windows-runs-beside-the-nucleus)). `cymd` still supervises them over two QEMU guestfwds. |
 | `cymira.wait=N` | Seconds the console waits for the primary personality before it falls back to a nucleus shell (default 900). The fallback prints the tails of `cymd.log`, `qemu.log` and `console.log`. |
 
 ### Agent authentication
@@ -171,6 +188,19 @@ a port, and nucleus/agent ports are reserved. Routes are listed in
 so their servers route through the host VM. Loopback-only listeners stay
 private.
 
+Windows can't run `ports.sh`, so it declares its ports (`PORTS=3389`, RDP,
+for RemoteApp windows; `cymd` writes `personalities/NAME/ports`). Declared
+routes are private to the machine. They are bound to the nucleus's
+`127.0.0.1` (`hostfwd_add n0 tcp:127.0.0.1:PORT-:PORT`), never its outside
+interface. Guests reach them at `10.0.2.2:PORT` (slirp maps the gateway to
+the nucleus's loopback) and at `127.0.0.1:PORT` through their forwarder. When
+the macOS host runs the VM (`personalities/NAME/hostvm`), there is no monitor
+in the nucleus. Instead `portroute` runs
+`socat TCP-LISTEN:PORT,bind=127.0.0.1 TCP:10.0.2.100:PORT`, and `run.sh`
+connects that guestfwd to the VM's unix socket `out/hostvm/NAME/port-PORT.sock`
+(mode 0700 directory, as for the agent). How to undo each route is kept in
+`/run/cymira-priv/portroute/PORT`.
+
 One loopback, too: each guest agent forks a small forwarder that watches
 `/run/cymira/ports` and listens on `127.0.0.1:PORT` for every port **another**
 personality serves, relaying to the machine address (`10.0.2.2:PORT`). So
@@ -184,6 +214,48 @@ host's loopback, and the nucleus has the routes themselves.
 From inside a personality the machine is `10.0.2.2`. In development,
 `CYMIRA_FWD="8080 2222" make run` forwards those ports from the
 workstation to the machine.
+
+### The desktop (GUI)
+
+One personality owns the machine's screen: the one whose `personality.conf`
+says `GUI=1` (Alpine, the primary). `cymd` gives it a 2D `virtio-gpu-pci`,
+`virtio-keyboard-pci` and `virtio-tablet-pci`, and QEMU serves that screen
+over its built-in VNC on the nucleus's `:0` (port 5900, reserved in
+`portroute`). The nucleus gains only QEMU's virtio-gpu module (156 KB); it
+never runs a graphics stack. Real hardware will instead hand the GPU to the
+GUI personality over VFIO (needs the `linux-lts` nucleus kernel, #12).
+
+Inside Alpine, init runs `/etc/cymira/desktop`: `udevd` (libinput ignores
+input devices udev hasn't classified, such as QEMU's tablet), `seatd`, and the labwc
+compositor (wlroots, CPU rendering via pixman because the virtio-gpu is
+2D-only). On top of labwc runs an Xfce desktop without xfce4-session: the
+panel (menu, launchers, window list via libxfce4windowing, clock; its layout
+is the system xfconf channel in `/etc/xdg/xfce4/xfconf`), Thunar,
+xfce4-terminal and the Xfce settings tools, with `swaybg` painting the
+background. A D-Bus session bus (xfconf needs it) listens at
+`/run/user/0/bus`. Xwayland (started on demand by labwc) runs X11 apps. The Wayland socket is
+`/run/user/0/wayland-0` and the X11 one `/tmp/.X11-unix/X0`; root's shells get
+`WAYLAND_DISPLAY`, `DISPLAY` and `DBUS_SESSION_BUS_ADDRESS` from
+`/etc/profile.d/cymira.sh`, so GUI programs started from the console open on
+the desktop. `cym exec` forwards `DISPLAY`, `WAYLAND_DISPLAY` and
+`XDG_RUNTIME_DIR`, and the Ubuntu container bind-mounts both socket
+directories, so its GUI apps (Wayland or X11) open there too. Without a screen (`GUI=0`), the launcher just idles.
+Log: `/var/log/desktop.log` in Alpine.
+
+In development `run.sh` forwards the VNC port to the host's localhost only
+(it has no password), on 5910 (`CYMIRA_VNC_PORT`; `0` turns it off).
+`tests/vnc.py` is a small client the acceptance test uses to capture the
+screen (`out/desktop.png`).
+
+Windows programs appear as their own windows through RDP RemoteApp. Alpine
+ships FreeRDP's `xfreerdp3`, which runs under Xwayland. A GUI route
+(`notepad`) run from a shell with a screen, or from its menu entry, goes to
+`/usr/libexec/cymira/guiapp`; `gui-menu` keeps the menu entries in
+`$XDG_RUNTIME_DIR/cymira-apps/applications`. See docs/WINDOWS.md, "RemoteApp
+windows". Nothing RDP-related runs in the nucleus: it only routes port 3389.
+
+Next (#8): FreeBSD apps over waypipe carried by `cym` (a separate VM can't
+share the sockets).
 
 ### Transport fallback
 
@@ -210,7 +282,10 @@ personalities/<name>/addr          vsock:CID:5555 | tcp:HOST:PORT
 personalities/<name>/{state,priority,type,console.log,qemu.log,monitor.sock}
                                    state: booting|provisioning|up|stopped|ondemand|unsupported
 personalities/<name>/{ondemand,wake}  on-demand marker + wake-up FIFO (ONDEMAND=1)
+personalities/<name>/ports         declared ports (PORTS=), routed by portroute
+personalities/<name>/hostvm        marker: the macOS host runs this VM (cymira.hostvm)
 routes/<cmd>                       name of the personality that provides <cmd>
+gui/<cmd>                          owner of a GUI route (GUI_ROUTES=; see guiapp)
 bin/<cmd> -> /usr/bin/cym          trampolines (last on every personality's PATH)
 cymd.log
 ```
@@ -310,5 +385,6 @@ binary always wins. To reach a specific one, use `cym exec <name> <cmd>`.
   commands on `PATH`, cwd/TTY/exit-status propagation.
 - **Planned:** shared network identity (one IP via a nucleus bridge and NAT),
   unified users/UIDs, a merged process view (`ps` across personalities),
-  seamless GUI windows (Wayland + waypipe / SPICE), and containers as
-  lightweight personalities.
+  seamless GUI windows (a Wayland desktop in the primary personality, now
+  running; waypipe from the others), and containers as lightweight
+  personalities.

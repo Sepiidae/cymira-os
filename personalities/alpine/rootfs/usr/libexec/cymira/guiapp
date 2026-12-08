@@ -1,0 +1,174 @@
+#!/bin/sh
+# guiapp OWNER CMD [ARGS...] - show a windowed program from personality OWNER
+# as its own window on this desktop.
+# guiapp OWNER --app KEY    - the same for an entry of OWNER's Start menu
+#                             (gui-menu's "Windows" submenu), by its key.
+# guiapp OWNER --list       - refresh the cached Start menu of OWNER:
+#                             $APPS/OWNER/{apps.tsv,icons/KEY.png}, apps.tsv
+#                             holding "KEY<TAB>NAME<TAB>LAUNCH" lines. Needs
+#                             OWNER up (gui-menu only asks then). The cym trampoline runs this for GUI
+# routes ($RUN/gui/CMD, from a personality's GUI_ROUTES=) when the caller has
+# a screen (DISPLAY/WAYLAND_DISPLAY); CYM_NOGUI=1 skips it. See
+# docs/WINDOWS.md, "RemoteApp windows".
+#
+# Windows (TYPE=windows-vm): an RDP RemoteApp (RAIL) connection with
+# FreeRDP's xfreerdp3 (the only FreeRDP client with RemoteApp), through
+# Xwayland. One connection per desktop shows every window of the RemoteApp
+# session; while it's up, further programs are started inside that session
+# (via the agent) instead of opening another connection, which would replace
+# it (Windows 11 allows one session per user). Like `start` on Windows, this
+# returns once the program is launched, not when its window closes.
+#
+# Credentials: before each new connection, Windows' cym agent (SYSTEM) sets a
+# fresh random password on the RDP account and xfreerdp3 gets it on stdin.
+# Nothing secret is stored, and none of it appears on a command line.
+set -u
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/run/cymira/bin
+owner=${1:?usage: guiapp OWNER CMD [ARGS...]} cmd=${2:?usage: guiapp OWNER CMD [ARGS...]}
+shift 2
+RUN=${CYMIRA_RUN:-/run/cymira}
+type=$(cat "$RUN/personalities/$owner/type" 2>/dev/null)
+# Nothing but Windows needs this yet: run anything else as a plain command.
+[ "$type" = windows-vm ] || exec cym exec "$owner" "$cmd" "$@"
+
+RAIL_PS=/usr/share/cymira/windows-rail.ps1
+APPS=${CYMIRA_APPS:-/var/lib/cymira/apps}
+PORT=3389
+D=${XDG_RUNTIME_DIR:-/tmp}/cymira-rail-$(id -u)/$owner
+mkdir -p "$D" && chmod 700 "$D"
+LOG=$D/xfreerdp.log
+export DISPLAY=${DISPLAY:-:0}
+die() { echo "$cmd: $*" >&2; exit 1; }
+
+# Single-quote for PowerShell ('' inside).
+psq() { printf "'%s'" "$(printf %s "$1" | sed "s/'/''/g")"; }
+# Windows command line from argv (CommandLineToArgvW rules, simplified:
+# quote arguments with blanks or quotes, escape embedded quotes).
+wincmd() {
+  out=
+  for a in "$@"; do
+    case "$a" in
+      ''|*[[:space:]\"]*) a="\"$(printf %s "$a" | sed 's/"/\\"/g')\"" ;;
+    esac
+    out="$out${out:+ }$a"
+  done
+  printf %s "$out"
+}
+# rail MODE [VAR=VALUE...] : run windows-rail.ps1 in Windows; prints its last line.
+# The script and its variables go over stdin; the first use boots Windows
+# (portd holds the session until it's up), hence the generous timeout.
+rail() {
+  { printf '$Mode=%s\n' "$(psq "$1")"; shift
+    for kv in "$@"; do printf '$%s=%s\n' "${kv%%=*}" "$(psq "${kv#*=}")"; done
+    cat "$RAIL_PS"
+  } | CYM_NOPTY=1 timeout 1200 cym exec "$owner" powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+        -Command '$s = [Console]::In.ReadToEnd(); Invoke-Expression $s' 2>>"$LOG" | tr -d '\r' | tail -n 1
+}
+# rail_all MODE : like rail, but the whole output.
+rail_all() {
+  { printf '$Mode=%s\n' "$(psq "$1")"; cat "$RAIL_PS"; } |
+    CYM_NOPTY=1 timeout 300 cym exec "$owner" powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+      -Command '$s = [Console]::In.ReadToEnd(); Invoke-Expression $s' 2>/dev/null | tr -d '\r'
+}
+alive() { [ -f "$D/pid" ] && kill -0 "$(cat "$D/pid")" 2>/dev/null; }
+# RDP answers an X.224 connection request with a TPKT (03 00). A plain TCP
+# connect isn't enough: the route accepts before Windows listens.
+rdp_ready() {
+  printf '\003\000\000\023\016\340\000\000\000\000\000\001\000\010\000\003\000\000\000' |
+    nc -w 3 127.0.0.1 $PORT 2>/dev/null | head -c 2 | od -An -tx1 | grep -q '03 00'
+}
+
+if [ "$cmd" = --list ]; then
+  # Never boots Windows: the agent must answer already.
+  [ "$(cat "$RUN/personalities/$owner/state" 2>/dev/null)" = up ] || exit 1
+  # Built beside the cache and swapped in with two renames (same filesystem),
+  # so menu entries never see the icons missing for more than an instant.
+  mkdir -p "$APPS"
+  t=$APPS/.$owner.new
+  rm -rf "${t:?}"; mkdir -p "$t/icons" || exit 1
+  rail_all apps > "$t/raw"
+  grep -qx end "$t/raw" || { rm -rf "${t:?}"; exit 1; }
+  # Key: a checksum of the launch string, stable across refreshes.
+  while IFS="$(printf '\t')" read -r tag name launch icon; do
+    [ "$tag" = app ] && [ -n "$name" ] && [ -n "$launch" ] || continue
+    key=$(printf %s "$launch" | cksum | cut -d' ' -f1)
+    printf '%s\t%s\t%s\n' "$key" "$name" "$launch" >> "$t/apps.tsv"
+    [ -n "$icon" ] && printf %s "$icon" | base64 -d > "$t/icons/$key.png" 2>/dev/null
+  done < "$t/raw"
+  rm -f "$t/raw"
+  [ -s "$t/apps.tsv" ] || { rm -rf "${t:?}"; exit 1; }
+  chmod 755 "$t"
+  rm -rf "${APPS:?}/.${owner:?}.old"
+  [ -d "$APPS/$owner" ] && mv "$APPS/$owner" "$APPS/.$owner.old"
+  mv "$t" "$APPS/$owner"
+  rm -rf "${APPS:?}/.${owner:?}.old"
+  exit 0
+fi
+# --app KEY: a Start menu entry. Its launch string (shell:AppsFolder\AUMID or
+# a .lnk path) goes to `start` inside the session, or to explorer.exe as the
+# program of a new RemoteApp connection; both open either kind.
+launch=
+if [ "$cmd" = --app ]; then
+  key=${1:?usage: guiapp OWNER --app KEY}
+  launch=$(awk -F'\t' -v k="$key" '$1 == k { print $3; exit }' "$APPS/$owner/apps.tsv" 2>/dev/null)
+  [ -n "$launch" ] || die "no Start menu entry $key for $owner"
+  cmd=$(awk -F'\t' -v k="$key" '$1 == k { print $2; exit }' "$APPS/$owner/apps.tsv")
+  set --
+fi
+
+# One launch at a time: a connection rotates the password.
+exec 9>"$D/lock"
+flock 9
+
+args=$(wincmd "$@")
+if alive; then
+  echo "== $(date +%T) $cmd $args (in the open session)" >> "$LOG"
+  r=$(rail run User="$(cat "$D/user")" Exe="${launch:-$cmd}" Arg="$args")
+  [ "$r" = started ] && exit 0
+  # The session is gone (logged off): start over with a new connection.
+  kill "$(cat "$D/pid")" 2>/dev/null
+fi
+
+pw=$(head -c 24 /dev/urandom | base64 | tr '+/' 'xy')
+: > "$LOG"
+r=$(rail connect Pw="$pw")
+case "$r" in
+  "ok "*) user=${r#ok } ;;
+  *) die "could not prepare $owner for RemoteApp (see $LOG)" ;;
+esac
+echo "$user" > "$D/user"
+
+# Windows was perhaps just booted: wait for portroute and the RDP service.
+i=0
+until rdp_ready; do
+  i=$((i + 1)); [ $i -ge 120 ] && die "$owner: no RDP on port $PORT"
+  sleep 1
+done
+
+# Everything, the password included, on stdin (/args-from). The certificate
+# is Windows' self-signed one and the connection never leaves the machine
+# (loopback -> nucleus -> Windows), so it isn't checked.
+app="program:$cmd"
+[ -n "$args" ] && app="$app,cmd:$args"
+[ -n "$launch" ] && app="program:explorer.exe,cmd:\"$launch\""
+cls=$(printf %s "$cmd" | tr -c 'A-Za-z0-9._-' _)
+# 9>&-: the connection must not hold the launch lock.
+setsid xfreerdp3 /args-from:stdin >>"$LOG" 2>&1 9>&- <<EOF &
+/v:127.0.0.1:$PORT
+/u:$user
+/p:$pw
+/cert:ignore
+/app:$app
+/wm-class:$cls
++clipboard
+-wallpaper
+/log-level:WARN
+EOF
+echo $! > "$D/pid"
+# Report a failed login or connection, which shows up within seconds.
+i=0
+while [ $i -lt 8 ]; do
+  sleep 1; i=$((i + 1))
+  alive || die "RemoteApp connection to $owner failed (see $LOG)"
+done
+exit 0

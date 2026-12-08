@@ -6,8 +6,13 @@ With no CMDs, runs the default acceptance checks. Exits non-zero on failure.
 Only uses the standard library (pty-based expect).
 """
 import functools, os, pty, socket, re, select, signal, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import vnc
 
 os.environ.setdefault("CYMIRA_FWD", "8081")   # outer host -> machine, for port routing
+# The desktop's VNC (#8), off 5910 so a test can run beside `make run`.
+os.environ.setdefault("CYMIRA_VNC_PORT", "5911")
+os.environ.setdefault("CYMIRA_WIN_VNC_PORT", "5913")   # Windows' screen, likewise
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # CYMIRA_QUICK=nucleus: test the nucleus alone. The session is told not to wait
 # for the primary personality (cymira.wait=0), so it drops to the nucleus
@@ -121,6 +126,8 @@ CHECKS = [
     ("cym exec nucleus sh -c 'cp /cymira/policy /tmp/p; echo deny alpine alpine >> /cymira/policy';"
      " cym exec alpine true 2>&1; cym exec nucleus cp /tmp/p /cymira/policy; cym exec alpine echo restored",
      r"denied by policy\s+restored", "portd policy denies and allows"),
+    ("command -v shutdown; shutdown -k 2>&1", r"^/usr/local/sbin/shutdown\s+shutdown: -k is not supported",
+     "power: shutdown is the machine-wide wrapper, not FreeBSD's"),
 ]
 
 # Run only if the FreeBSD personality is in the store. First boot provisions
@@ -212,6 +219,63 @@ NUCLEUS_CHECKS = [
 ]
 
 
+# The desktop (#8): only when the primary personality has a screen (GUI=1).
+DESKTOP_CHECKS = [
+    ("i=0; until pgrep -x labwc >/dev/null || [ $i -ge 60 ]; do sleep 1; i=$((i+1)); done; pgrep -x labwc >/dev/null && echo labwc-up",
+     r"labwc-up", "desktop: labwc runs in the primary personality", 90),
+    ("i=0; until pgrep -x xfce4-panel >/dev/null || [ $i -ge 60 ]; do sleep 1; i=$((i+1)); done; pgrep -x xfce4-panel >/dev/null && echo panel-up",
+     r"panel-up", "desktop: the Xfce panel runs on it", 90),
+    ("echo $WAYLAND_DISPLAY; grim /tmp/shot.png && echo shot-ok", r"^wayland-0\s+shot-ok",
+     "desktop: a client in the console session draws on it (grim)"),
+    ("echo $DISPLAY; xdpyinfo | grep dimensions", r"^:0\s+dimensions:\s+\d+x\d+",
+     "desktop: X11 apps work from the console session (Xwayland)", 60),
+]
+# Once Ubuntu is up: its apps see the same display sockets and variables.
+DESKTOP_UBUNTU_CHECKS = [
+    ("cym exec ubuntu sh -c 'echo $DISPLAY $WAYLAND_DISPLAY; [ -S /tmp/.X11-unix/X0 ] && [ -S /run/user/0/wayland-0 ] && echo sockets'",
+     r"^:0 wayland-0\s+sockets$", "desktop: the Ubuntu container sees the X11 and Wayland sockets"),
+]
+
+
+def check_vnc_desktop(port, png, limit=60):
+    """The screen reaches the host over VNC and shows more than a blank background."""
+    end, last = time.time() + limit, "no attempt"
+    while time.time() < end:
+        try:
+            w, h, rgb = vnc.capture(port)
+            n = vnc.colours(rgb)
+            vnc.write_png(png, w, h, rgb)
+            last = f"{w}x{h}, {n} colours"
+            if w >= 640 and h >= 480 and n >= 16:   # a terminal with text, not a solid fill
+                return True, last
+        except (OSError, ValueError, EOFError) as e:
+            last = f"error: {e}"
+        time.sleep(3)
+    return False, last
+
+
+def check_vnc_pointer(port, png):
+    """Moving the VNC pointer moves the cursor on the desktop (libinput sees the tablet)."""
+    try:
+        vnc.send_input(port, [("move", 40, 40)])
+        time.sleep(1)
+        _, _, before = vnc.capture(port)
+        vnc.send_input(port, [("move", 40 + i * 30, 40 + i * 18) for i in range(1, 31)])
+        vnc.send_input(port, [("move", 940, 580)])    # settle on the end point
+        time.sleep(2)
+        w, h, after = vnc.capture(port)
+        vnc.write_png(png, w, h, after)
+    except (OSError, ValueError, EOFError) as e:
+        return False, f"error: {e}"
+    # Pixels that changed around the old (40,40) and new (940,580) cursor spots
+    # (the box allows for the cursor's hotspot and shape).
+    def changed(cx, cy):
+        return sum(before[(y * w + x) * 3:(y * w + x) * 3 + 3] != after[(y * w + x) * 3:(y * w + x) * 3 + 3]
+                   for y in range(cy - 16, cy + 32) for x in range(cx - 16, cx + 32))
+    old, new = changed(40, 40), changed(940, 580)
+    return old > 20 and new > 20, f"{old} px changed at the old spot, {new} at the new"
+
+
 def host_fetch(port, timeout=10):
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
@@ -253,6 +317,52 @@ WINDOWS_CHECKS = [
 ]
 
 
+# RemoteApp windows (docs/WINDOWS.md): Windows programs as their own windows
+# on the desktop. Need Windows built and the desktop up.
+REMOTEAPP_CHECKS = [
+    ("cat /run/cymira/gui/notepad /run/cymira/routes/notepad | sort -u", r"^windows$",
+     "remoteapp: notepad is a GUI route owned by windows"),
+    ("i=0; until [ -f $XDG_RUNTIME_DIR/cymira-apps/applications/cymira-notepad.desktop ] || [ $i -ge 30 ]; do sleep 1; i=$((i+1)); done;"
+     " grep -E '^(Name|Exec)=' $XDG_RUNTIME_DIR/cymira-apps/applications/cymira-notepad.desktop | tr '\\n' ' '",
+     r"Name=Notepad Exec=notepad", "remoteapp: the desktop menu has an entry for it"),
+    ("notepad; echo rc=$?", r"rc=0$", "remoteapp: `notepad` from the session launches it", WINDOWS_TIMEOUT),
+    # FreeRDP also creates a 1x1 "RemoteApp Marker Window" per connection: skip it.
+    ("w() { xwininfo -root -tree | grep -i 'notepad\"' | grep -v 'Marker Window'; };"
+     " i=0; until w | grep -q . || [ $i -ge 90 ]; do sleep 1; i=$((i+1)); done; w | head -1",
+     r"(?i)notepad\".*\b(\d{2,4})x(\d{2,4})", "remoteapp: a Notepad window appears on the desktop (Xwayland)", 120),
+    ("mspaint; echo rc=$?; i=0; until xwininfo -root -tree | grep -qi 'paint\"' || [ $i -ge 60 ]; do sleep 1; i=$((i+1)); done;"
+     " xwininfo -root -tree | grep -ci 'paint\"'; pgrep xfreerdp3 | wc -l",
+     r"rc=0\s+[1-9]\d*\s+1$", "remoteapp: a second program opens in the same connection", 180),
+    # Windows' Start menu in the desktop menu (gui-menu caches it once Windows is up).
+    ("i=0; until [ -s /var/lib/cymira/apps/windows/apps.tsv ] || [ $i -ge 180 ]; do sleep 1; i=$((i+1)); done;"
+     " wc -l < /var/lib/cymira/apps/windows/apps.tsv; cut -f2 /var/lib/cymira/apps/windows/apps.tsv | grep -x Calculator",
+     r"^([2-9]\d|\d{3,})\s+Calculator$", "start menu: Windows' Start menu apps cached", 240),
+    ("i=0; until grep -lqx 'Name=Calculator' $XDG_RUNTIME_DIR/cymira-apps/applications/cymira-start-windows-*.desktop 2>/dev/null"
+     " || [ $i -ge 30 ]; do sleep 1; i=$((i+1)); done;"
+     " d=$(grep -lx 'Name=Calculator' $XDG_RUNTIME_DIR/cymira-apps/applications/cymira-start-windows-*.desktop);"
+     " ic=$(sed -n 's/^Icon=//p' $d); i=0; until [ -f \"$ic\" ] || [ $i -ge 30 ]; do sleep 1; i=$((i+1)); done;"
+     " grep -E '^(Categories|Icon)=' $d | sort | tr '\\n' ' '; file -b \"$ic\" | cut -d, -f1-2;"
+     " [ -f \"$ic\" ] || { echo; ls -la --full-time /var/lib/cymira/apps /var/lib/cymira/apps/windows; ls /var/lib/cymira/apps/windows/icons | wc -l; cat /proc/uptime; }",
+     r"Categories=X-Cymira-Windows;\s+Icon=/var/lib/cymira/apps/windows/icons/\d+\.png\s+PNG image data, 48 x 48",
+     "start menu: a desktop entry with the app's own icon", 60),
+    ("d=$(grep -lx 'Name=Calculator' $XDG_RUNTIME_DIR/cymira-apps/applications/cymira-start-windows-*.desktop);"
+     " $(sed -n 's/^Exec=//p' $d); echo rc=$?;"
+     " w() { xwininfo -root -tree | grep '\"Calculator\"'; }; i=0; until w | grep -q . || [ $i -ge 90 ]; do sleep 1; i=$((i+1)); done; w | head -1",
+     r"rc=0\s+.*\"Calculator\".*\b\d{2,4}x\d{2,4}", "start menu: an entry opens its app (Calculator)", 180),
+    ("CYM_NOGUI=1 cmd /c echo console-route", r"console-route", "remoteapp: console routes unchanged"),
+]
+
+
+def check_remoteapp_screen(port, png):
+    """The RemoteApp window shows up in the desktop's VNC picture (not a full Windows desktop)."""
+    try:
+        w, h, rgb = vnc.capture(port)
+        vnc.write_png(png, w, h, rgb)
+        return True, f"{w}x{h}, {vnc.colours(rgb)} colours"
+    except (OSError, ValueError, EOFError) as e:
+        return False, f"error: {e}"
+
+
 def main():
     # An outer `timeout` sends SIGTERM: exit through `finally` so QEMU is
     # killed too, instead of being left running (holding the forwarded port).
@@ -267,7 +377,7 @@ def main():
         print(f"booted to personality shell in {time.time() - t0:.1f}s")
         if args:
             for cmd in args:
-                print(f"$ {cmd}\n{c.run(cmd, timeout=300)}")
+                print(f"$ {cmd}\n{c.run(cmd, timeout=float(os.environ.get('CYMIRA_CMD_TIMEOUT', 300)))}")
         else:
             if not WINDOWS_BUILT:
                 print("[SKIP] windows personality not built (make windows)")
@@ -280,6 +390,26 @@ def main():
                 failed += run_checks(c, CHECKS[:4])
                 raise StopIteration
             failed += run_checks(c, CHECKS + (WINDOWS_CHECKS if WINDOWS_BUILT else []))
+            if c.run("[ -e /dev/dri/card0 ] && echo gui") == "gui":
+                failed += run_checks(c, DESKTOP_CHECKS)
+                png = os.path.join(ROOT, "out", "desktop.png")
+                ok, what = check_vnc_desktop(int(os.environ["CYMIRA_VNC_PORT"]), png)
+                failed += not ok
+                print(f"[{'PASS' if ok else 'FAIL'}] desktop: the host sees it over VNC ({what}; {png})")
+                ok, what = check_vnc_pointer(int(os.environ["CYMIRA_VNC_PORT"]),
+                                             os.path.join(ROOT, "out", "desktop-pointer.png"))
+                failed += not ok
+                print(f"[{'PASS' if ok else 'FAIL'}] desktop: the VNC mouse moves the cursor ({what})")
+                if WINDOWS_BUILT:
+                    failed += run_checks(c, REMOTEAPP_CHECKS)
+                    png = os.path.join(ROOT, "out", "remoteapp.png")
+                    ok, what = check_remoteapp_screen(int(os.environ["CYMIRA_VNC_PORT"]), png)
+                    failed += not ok
+                    print(f"[{'PASS' if ok else 'FAIL'}] remoteapp: desktop captured with the windows ({what}; {png})")
+                else:
+                    print("[SKIP] remoteapp: windows personality not built")
+            else:
+                print("[SKIP] desktop: primary personality has no screen (GUI=1)")
             up = set()
             if c.run("cat /run/cymira/personalities/freebsd/type 2>/dev/null") == "bsd-vm":
                 t1 = time.time()
@@ -297,6 +427,8 @@ def main():
                 if wait_up(c, "ubuntu"):
                     up.add("ubuntu")
                     failed += run_checks(c, UBUNTU_CHECKS)
+                    if c.run("[ -e /dev/dri/card0 ] && echo gui") == "gui":
+                        failed += run_checks(c, DESKTOP_UBUNTU_CHECKS)
                 else:
                     print("[FAIL] ubuntu never came up")
                     failed += 1
@@ -306,7 +438,14 @@ def main():
                 failed += run_checks(c, MERGED_CHECKS)
                 failed += run_checks(c, USER_CHECKS)
                 failed += run_checks(c, PORT_CHECKS)
-                got = host_fetch(8081)
+                # The FreeBSD server is a loop that restarts `nc` after each
+                # connection; the checks above just used it, so give it a
+                # moment to listen again.
+                for _ in range(5):
+                    got = host_fetch(8081)
+                    if "hello-from-freebsd" in got:
+                        break
+                    time.sleep(1)
                 ok = "hello-from-freebsd" in got
                 failed += not ok
                 print(f"[{'PASS' if ok else 'FAIL'}] ports: the outside world reaches FreeBSD at machine:8081")

@@ -21,7 +21,7 @@ a small message layer stitches them together.
    └─────────▲───────────┘ └─────────▲───────────┘ └─────────▲───────────┘
              │ virtio-vsock / virtio-net / virtio-9p (/home, /run/cymira)
    ┌─────────┴───────────────────────┴───────────────────────┴───────────┐
-   │ nucleus: Linux (Alpine linux-virt) + busybox init + QEMU + `cym`      │
+   │ nucleus: Linux (Alpine linux-lts) + busybox init + QEMU + `cym`       │
    │   cym portd  - port broker (Mach name server / port rights)           │
    │   cymd       - personality supervisor, publishes command routes       │
    └───────────────────────────────────────────────────────────────────────┘
@@ -69,7 +69,7 @@ CYMIRA_DISK=1 make run     # boot it through UEFI firmware, like real hardware
 to a disk with `dd`). It holds one unified kernel image (kernel + nucleus +
 command line) at `\EFI\BOOT\BOOT{AA64,X64}.EFI` and the store partition. The
 default console is the screen (`DISK_CONSOLE=tty0`). On real hardware the
-stock `linux-virt` kernel only has virtio drivers so far (see the roadmap).
+stock `linux-lts` kernel loads drivers for whatever devices it finds.
 
 `store.img` holds the machine's state (personality disks, `/home`), and
 rebuilds update it in place. `make docker-build REIMAGE=alpine` rebuilds one
@@ -77,9 +77,15 @@ personality's disk. `STORE_RESET=1` starts over. `PERSONALITIES="alpine"`
 limits which personalities are built.
 
 A Windows personality is opt-in, because you supply the install ISO:
-`make docker-windows WINDOWS_ISO=/path/to/windows.iso` (x86_64; see
+`make docker-windows WINDOWS_ISO=/path/to/windows.iso` (x86_64 Server/11, or Windows 11 on Arm; see
 [docs/WINDOWS.md](docs/WINDOWS.md); implemented but not yet boot-tested). It
 boots on demand, the first time you run one of its commands (`cmd`, `pwsh`...).
+
+The desktop (Xfce on labwc, running in Alpine) is served over VNC: while Cymira runs,
+open `vnc://localhost:5910` (on macOS, Finder > Go > Connect to Server, or
+any VNC viewer). GUI programs (Wayland or X11) started from Alpine's shells or the Ubuntu
+container open there. `shutdown -h now`, like `poweroff`, stops the whole
+machine.
 
 To exit QEMU, press `Ctrl-a x`. To build the other architecture, use
 `make docker-build PLATFORM=linux/amd64` (or `linux/arm64`). The nucleus

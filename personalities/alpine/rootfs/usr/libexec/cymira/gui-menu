@@ -1,0 +1,100 @@
+#!/bin/sh
+# gui-menu - the desktop's menu entries for other personalities' windowed
+# programs (GUI routes, $RUN/gui/CMD -> owner, e.g. Windows' notepad). Keeps
+# $XDG_RUNTIME_DIR/cymira-apps/applications in step with the registry; the
+# desktop puts that directory first in XDG_DATA_DIRS (/etc/cymira/desktop),
+# and the Xfce menu picks up changes by itself. Each entry runs the plain
+# command (Exec=notepad), so it goes through the route like a typed command
+# (cym -> guiapp -> a RemoteApp window). Started by labwc's autostart.
+#
+# Windows' Start menu, too: a "Windows" submenu (Categories=X-Cymira-Windows,
+# /etc/xdg/menus/applications-merged/cymira-windows.menu) with one entry per
+# Start menu app, real icons included. The list is cached on disk
+# (/var/lib/cymira/apps/NAME, guiapp --list), so the menu is there before
+# Windows boots; picking an entry boots it on demand like any route. It is
+# refreshed whenever Windows comes up (never booted just for this), then
+# hourly while it stays up.
+RUN=${CYMIRA_RUN:-/run/cymira}
+A=${XDG_RUNTIME_DIR:-/run/user/0}/cymira-apps/applications
+APPS=${CYMIRA_APPS:-/var/lib/cymira/apps}
+mkdir -p "$A"
+
+# start_menu NAME : entries for personality NAME's cached Start menu.
+start_menu() {
+  idx=$APPS/$1/apps.tsv
+  [ -f "$idx" ] || return 0
+  stamp=$A/.start-$1
+  [ -f "$stamp" ] && [ ! "$idx" -nt "$stamp" ] && return 0
+  rm -f "$A/cymira-start-$1-"*.desktop
+  while IFS="$(printf '\t')" read -r key name _; do
+    case "$key" in ''|*[!0-9]*) continue ;; esac
+    icon=$APPS/$1/icons/$key.png
+    [ -f "$icon" ] || icon=application-x-executable
+    # Exec carries only the key: names and launch strings hold characters
+    # (backslashes, quotes) that desktop-entry quoting mangles.
+    printf '[Desktop Entry]\nType=Application\nName=%s\nComment=%s (%s)\nExec=/usr/libexec/cymira/guiapp %s --app %s\nIcon=%s\nCategories=X-Cymira-Windows;\nTerminal=false\nX-Cymira-Personality=%s\n' \
+      "$name" "$name" "$1" "$1" "$key" "$icon" "$1" > "$A/cymira-start-$1-$key.desktop"
+  done < "$idx"
+  touch "$stamp"
+}
+# refresh NAME : re-read NAME's Start menu when it has just come up, or hourly.
+refresh() {
+  st=$(cat "$RUN/personalities/$1/state" 2>/dev/null)
+  last=$(cat "$A/.state-$1" 2>/dev/null); echo "$st" > "$A/.state-$1"
+  [ "$st" = up ] || return 0
+  idx=$APPS/$1/apps.tsv
+  if [ "$last" != up ] || [ ! -f "$idx" ] || [ -n "$(find "$idx" -mmin +60 2>/dev/null)" ]; then
+    [ -f "$A/.listing-$1" ] && return 0
+    { : > "$A/.listing-$1"; /usr/libexec/cymira/guiapp "$1" --list; rm -f "$A/.listing-$1"; } >/dev/null 2>&1 &
+  fi
+}
+rm -f "$A"/.listing-* "$A"/.start-* "$A"/.state-*
+
+# Friendlier names and icons for well-known programs; others get their
+# command name, capitalised.
+label() {
+  case "$1" in
+    notepad) echo "Notepad|accessories-text-editor|Utility;TextEditor;" ;;
+    mspaint) echo "Paint|applications-graphics|Graphics;2DGraphics;" ;;
+    calc)    echo "Calculator|accessories-calculator|Utility;Calculator;" ;;
+    *)       echo "$(echo "$1" | cut -c1 | tr a-z A-Z)$(echo "$1" | cut -c2-)|application-x-executable|Utility;" ;;
+  esac
+}
+
+while :; do
+  for f in "$RUN"/gui/*; do
+    [ -f "$f" ] || continue
+    c=$(basename "$f") owner=$(cat "$f")
+    case "$c" in *[!A-Za-z0-9._+-]*) continue ;; esac
+    d=$A/cymira-$c.desktop
+    [ -f "$d" ] && grep -qx "X-Cymira-Personality=$owner" "$d" && continue
+    IFS='|' read -r name icon cats <<E
+$(label "$c")
+E
+    cat > "$d.tmp" <<E
+[Desktop Entry]
+Type=Application
+Name=$name
+Comment=$name ($owner)
+Exec=$c
+Icon=$icon
+Categories=$cats
+Terminal=false
+X-Cymira-Personality=$owner
+E
+    mv "$d.tmp" "$d"
+  done
+  for P in "$RUN"/personalities/*/; do
+    n=$(basename "$P")
+    [ "$(cat "$P/type" 2>/dev/null)" = windows-vm ] || continue
+    refresh "$n"
+    start_menu "$n"
+  done
+  for d in "$A"/cymira-*.desktop; do
+    [ -f "$d" ] || continue
+    case "$d" in */cymira-start-*) continue ;; esac
+    c=${d##*/cymira-}; c=${c%.desktop}
+    [ -f "$RUN/gui/$c" ] || rm -f "$d"
+  done
+  sleep 10
+done

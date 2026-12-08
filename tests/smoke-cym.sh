@@ -84,4 +84,16 @@ mkdir -p $OD && echo tcp:127.0.0.1:15555 > $OD/addr && echo ondemand > $OD/state
 : > $OD/ondemand && mkfifo $OD/wake
 ( read -r _ < $OD/wake; echo booting > $OD/state; sleep 2; echo up > $OD/state ) &
 check "on-demand boot" "woke" "$($CYM exec od echo woke)"
+# GUI routes: with a screen, a route listed in gui/ goes to the local GUI
+# handler (Alpine's opens a RemoteApp window); otherwise it's a plain route.
+mkdir -p $CYMIRA_RUN/gui /usr/libexec/cymira
+echo demo > $CYMIRA_RUN/routes/guiprog && echo demo > $CYMIRA_RUN/gui/guiprog
+ln -s "$CYM" "$T/guiprog"
+H=/usr/libexec/cymira/guiapp
+[ -e $H ] || { printf '#!/bin/sh\necho "handler $*"\n' > $H; chmod 755 $H; made_h=1; }
+check "gui route: handler with a screen" "handler demo guiprog a b" "$(DISPLAY=:0 $T/guiprog a b 2>&1)"
+check "gui route: plain route without one" "guiprog: No such file" "$(env -u DISPLAY -u WAYLAND_DISPLAY $T/guiprog 2>&1 | grep -o 'guiprog: No such file')"
+check "gui route: CYM_NOGUI forces the route" "guiprog: No such file" "$(DISPLAY=:0 CYM_NOGUI=1 $T/guiprog 2>&1 | grep -o 'guiprog: No such file')"
+check "gui route: only for its owner" "" "$(echo other > $CYMIRA_RUN/gui/guiprog; DISPLAY=:0 $T/guiprog 2>&1 | grep handler)"
+[ -n "${made_h:-}" ] && rm -f $H
 exit $fail
