@@ -11,8 +11,12 @@ mount -t tmpfs -o mode=1777 tmpfs /tmp
 hostname cymira
 dmesg -n 1
 
-for m in virtio_blk virtio_net virtio_rng ext4 vsock vhost_vsock vmw_vsock_virtio_transport \
-         tun bridge 9pnet_virtio 9p kvm kvm_intel kvm_amd; do
+# Drivers for the devices present (the nucleus kernel, linux-lts, has even
+# virtio_pci as a module), then what QEMU and the store need.
+find /sys/devices -name modalias -exec cat {} + 2>/dev/null | sort -u |
+  xargs modprobe -qa 2>/dev/null
+for m in virtio_pci virtio_mmio virtio_blk virtio_net virtio_rng ext4 vsock vhost_vsock \
+         vmw_vsock_virtio_transport tun bridge 9pnet_virtio 9p kvm kvm_intel kvm_amd; do
   modprobe -q $m 2>/dev/null
 done
 

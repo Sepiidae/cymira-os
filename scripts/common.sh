@@ -38,8 +38,9 @@ mk_cpio() {
   (cd "$1" && find . -print0 | cpio --null -o -H newc --owner=0:0 --quiet) | gzip -9 > "$2"
 }
 
-# extract_modules DIR : unpack the kernel module tree (lib/modules/...) into DIR.
-extract_modules() { mkdir -p "$1" && tar -C "$1" -xzf "$OUT/kernel/modules.tar.gz"; }
+# extract_modules DIR [KERNELDIR] : unpack a kernel's module tree
+# (lib/modules/...) into DIR; KERNELDIR defaults to the guest kernel.
+extract_modules() { mkdir -p "$1" && tar -C "$1" -xzf "${2:-$OUT/kernel}/modules.tar.gz"; }
 
 # Kernel modules every Cymira Linux kernel (nucleus or guest) loads early.
 EARLY_MODULES="virtio_blk virtio_net virtio_mmio virtio_rng ext4 vsock vmw_vsock_virtio_transport \

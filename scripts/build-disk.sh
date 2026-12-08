@@ -11,7 +11,7 @@
 # runs on): tty0 (screen) for a real machine, serial for QEMU -nographic.
 . "$(dirname "$0")/common.sh"
 die() { log "error: $*"; exit 1; }
-for f in kernel/vmlinuz nucleus.cpio.gz store.img; do
+for f in kernel-nucleus/vmlinuz nucleus.cpio.gz store.img; do
   [ -f "$OUT/$f" ] || die "missing $OUT/$f (make all first)"
 done
 case "$ARCH" in
@@ -27,7 +27,7 @@ T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 
 log "disk: unified kernel image ($ARCH, primary console ${DISK_CONSOLE:-tty0})"
-ukify build --linux "$OUT/kernel/vmlinuz" --initrd "$OUT/nucleus.cpio.gz" \
+ukify build --linux "$OUT/kernel-nucleus/vmlinuz" --initrd "$OUT/nucleus.cpio.gz" \
   --cmdline "$CONSOLES quiet ${DISK_CMDLINE:-}" \
   --uname "$(cat "$OUT/kernel/version")" \
   --stub "/usr/lib/systemd/boot/efi/$STUB" --output "$T/cymira.efi" >/dev/null
